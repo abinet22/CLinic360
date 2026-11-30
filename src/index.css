@@ -46,6 +46,16 @@
     border: none !important;
     box-shadow: none !important;
   }
+  .print-paper-a4 {
+    max-width: 210mm !important;
+    padding: 10mm !important;
+    font-size: 11px !important;
+  }
+  .print-paper-a5 {
+    max-width: 148mm !important;
+    padding: 8mm !important;
+    font-size: 10px !important;
+  }
   body {
     background: #ffffff !important;
   }

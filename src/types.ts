@@ -70,6 +70,7 @@ export interface Patient {
   next_of_kin_phone?: string | null;
   blood_group?: string | null;
   allergies?: string | null;
+  chronic_conditions?: string | null;
   patient_type: 'self-pay' | 'insurance' | 'credit' | 'exempt';
   payer_name: string | null;
   insurance_number: string | null;
@@ -77,6 +78,107 @@ export interface Patient {
   dob_estimated?: number;
   status: string;
   created_at: string;
+}
+
+export type PrescriptionType = 'OUTPATIENT' | 'INPATIENT' | 'DISCHARGE';
+export type UrgencyLevel = 'routine' | 'urgent' | 'STAT';
+
+export interface ClinicalDiagnosis {
+  id: number;
+  visit_id: number | null;
+  admission_id: number | null;
+  patient_id: number;
+  icd_code: string | null;
+  description: string;
+  diagnosis_type: 'primary' | 'secondary' | string;
+  clinical_status: string;
+  recorded_by?: number;
+  recorded_by_name?: string | null;
+  created_at: string;
+}
+
+export interface ClinicalNoteAddendum {
+  id: number;
+  entity_type: 'visit' | 'ward_round' | 'discharge_summary' | string;
+  entity_id: number;
+  visit_id: number | null;
+  admission_id: number | null;
+  patient_id: number;
+  addendum_text: string;
+  reason: string;
+  author_id?: number;
+  author_name?: string | null;
+  created_at: string;
+}
+
+export interface ClinicalReferral {
+  id: number;
+  visit_id: number | null;
+  admission_id: number | null;
+  patient_id: number;
+  ordered_by: number;
+  ordered_by_name?: string | null;
+  referral_type: 'specialist' | 'procedure' | 'external' | 'physiotherapy' | string;
+  target_specialty: string;
+  target_doctor_id: number | null;
+  target_doctor_name?: string | null;
+  urgency: UrgencyLevel | string;
+  reason: string;
+  clinical_summary: string | null;
+  status: 'pending' | 'scheduled' | 'completed' | 'cancelled' | string;
+  created_at: string;
+}
+
+export interface PatientClinicalSnapshot {
+  patient: Patient;
+  chronicConditions: string | null;
+  vitalsTrend: Array<VitalsRecord & { admission_id?: number | null; heart_rate?: number | null; temperature_c?: number | null }>;
+  activeOpdMeds: Array<{
+    id: number;
+    prescription_number: string | null;
+    prescription_type: PrescriptionType | string;
+    status: string;
+    created_at: string;
+    medicine_id: number;
+    generic_name: string;
+    strength: string;
+    dosage: string;
+    route: string | null;
+    frequency: string;
+    duration_days: number;
+  }>;
+  activeIpdMeds: MedicationOrder[];
+  priorVisits: Array<{
+    id: number;
+    visit_number: string;
+    visit_type: string | null;
+    chief_complaint: string | null;
+    diagnosis_code: string | null;
+    diagnosis_text: string | null;
+    treatment_plan: string | null;
+    note_status?: string;
+    status: string;
+    created_at: string;
+    doctor_name: string | null;
+  }>;
+  admissions: Array<{
+    id: number;
+    admission_number: string;
+    ward_name: string;
+    room_number?: string | null;
+    bed_number: string | null;
+    admission_diagnosis: string;
+    discharge_summary: string | null;
+    discharge_condition?: string | null;
+    status: string;
+    admitted_at: string;
+    discharged_at: string | null;
+    attending_doctor_name?: string | null;
+  }>;
+  verifiedLabs: LabOrder[];
+  finalImaging: ImagingOrder[];
+  diagnoses: ClinicalDiagnosis[];
+  referrals: ClinicalReferral[];
 }
 
 export interface QueueTicket {
@@ -159,7 +261,12 @@ export interface Visit {
   diagnosis_code: string | null;
   diagnosis_text: string | null;
   treatment_plan: string | null;
+  clinical_goals?: string | null;
   follow_up_date: string | null;
+  note_status?: 'draft' | 'signed' | string;
+  signed_by?: number | null;
+  signed_at?: string | null;
+  signed_by_name?: string | null;
   status: 'triage' | 'in_consultation' | 'awaiting_results' | 'closed';
   reopen_reason: string | null;
   created_at: string;
@@ -169,6 +276,7 @@ export interface Visit {
   sex: string;
   date_of_birth: string;
   allergies: string | null;
+  chronic_conditions?: string | null;
   blood_group: string | null;
   patient_type: string;
   doctor_name: string | null;
@@ -213,7 +321,9 @@ export interface LabPanelResultItem {
 
 export interface LabOrder {
   id: number;
-  visit_id: number;
+  visit_id: number | null;
+  admission_id?: number | null;
+  urgency?: UrgencyLevel | string;
   patient_id: number;
   test_code: string;
   test_name: string;
@@ -233,7 +343,7 @@ export interface LabOrder {
   entered_by_name: string | null;
   verified_by_name: string | null;
   triage_priority: string | null;
-  status: 'ordered' | 'collected' | 'resulted' | 'verified' | 'amended' | 'rejected';
+  status: 'ordered' | 'collected' | 'resulted' | 'verified' | 'amended' | 'rejected' | 'cancelled';
   invoice_number: string | null;
   invoice_status: string | null;
   mrn: string;
@@ -265,7 +375,9 @@ export interface ImagingAttachment {
 
 export interface ImagingOrder {
   id: number;
-  visit_id: number;
+  visit_id: number | null;
+  admission_id?: number | null;
+  urgency?: UrgencyLevel | string;
   patient_id: number;
   catalog_id: number;
   exam_code: string;
@@ -279,7 +391,7 @@ export interface ImagingOrder {
   impression: string | null;
   addendum: string | null;
   attachment_count?: number;
-  status: 'ordered' | 'scheduled' | 'performed' | 'reported_draft' | 'reported_final';
+  status: 'ordered' | 'scheduled' | 'performed' | 'reported_draft' | 'reported_final' | 'cancelled';
   invoice_number: string | null;
   invoice_status: string | null;
   mrn: string;
@@ -302,6 +414,7 @@ export interface Ward {
 export interface Bed {
   id: number;
   ward_id: number;
+  room_number?: string | null;
   bed_number: string;
   status: 'vacant' | 'reserved' | 'occupied' | 'cleaning' | 'out_of_service';
   ward_code: string;
@@ -309,6 +422,7 @@ export interface Bed {
   daily_tariff: number;
   admission_id: number | null;
   admission_number: string | null;
+  acuity_level?: string | null;
   mrn: string | null;
   first_name: string | null;
   last_name: string | null;
@@ -321,8 +435,17 @@ export interface Admission {
   visit_id: number | null;
   ward_id: number;
   bed_id: number | null;
+  admitting_doctor_id?: number;
+  attending_doctor_id?: number | null;
+  acuity_level?: 'stable' | 'guarded' | 'critical' | string | null;
   admission_diagnosis: string;
   discharge_summary: string | null;
+  discharge_condition?: string | null;
+  discharge_instructions?: string | null;
+  discharge_medications_note?: string | null;
+  follow_up_date?: string | null;
+  discharge_signed_at?: string | null;
+  discharge_signed_by_name?: string | null;
   discharge_cleared: number;
   status: 'ordered' | 'admitted' | 'discharge_ordered' | 'cleared' | 'discharged';
   admitted_at: string;
@@ -339,11 +462,35 @@ export interface Admission {
   first_name: string;
   last_name: string;
   sex: string;
+  date_of_birth?: string;
   patient_type?: string;
   allergies: string | null;
+  chronic_conditions?: string | null;
   ward_name: string;
+  room_number?: string | null;
   bed_number: string | null;
+  bed_status?: string | null;
   doctor_name: string;
+  attending_doctor_name?: string | null;
+  active_med_count?: number;
+  last_round_at?: string | null;
+  last_round_condition?: string | null;
+  latest_bp_systolic?: number | null;
+  latest_bp_diastolic?: number | null;
+  latest_temperature?: number | null;
+  latest_spo2?: number | null;
+  latest_pulse?: number | null;
+  latest_early_warning?: number | null;
+}
+
+export interface DoctorAssignedAdmission extends Admission {
+  admission_id?: number;
+  ward_code?: string;
+  admitting_doctor_name?: string;
+  bp_systolic?: number | null;
+  bp_diastolic?: number | null;
+  spo2?: number | null;
+  early_warning_flag?: number | null;
 }
 
 export interface MedicationAdministration {
@@ -387,52 +534,191 @@ export interface PrescriptionItem {
   id: number;
   medicine_id: number;
   code: string;
+  medicine_name?: string | null;
   generic_name: string;
+  brand_name?: string | null;
   strength: string;
   form: string;
+  unit_of_measure?: string | null;
+  classification?: 'otc' | 'prescription_only' | 'controlled' | string;
+  prescription_required?: number;
   dosage: string;
+  route?: string | null;
   frequency: string;
   duration_days: number;
   quantity: number;
   selected_qty?: number | null;
   external_qty?: number | null;
   unit_price?: number;
+  purchase_price?: number;
   dispensed_qty: number;
+  pending_billed_qty?: number;
+  remaining_qty?: number;
+  available_to_bill_qty?: number;
+  item_status?: string | null;
   stock_qty: number;
   batch_number: string;
   expiry_date: string;
   instructions: string | null;
+  start_at?: string | null;
+  prn_condition?: string | null;
+  stop_review_at?: string | null;
+  discontinued_at?: string | null;
+  discontinue_reason?: string | null;
   store_item_id?: number | null;
   fefo_batches?: FefoBatchOption[];
 }
 
+export interface PharmacySaleItem {
+  id: number;
+  sale_id: number;
+  prescription_item_id: number | null;
+  medicine_id: number;
+  medicine_name: string;
+  generic_name: string;
+  code: string;
+  quantity: number;
+  unit_price: number;
+  purchase_cost: number;
+  line_total: number;
+  dispensed_qty: number;
+  returned_qty: number;
+  batch_number: string | null;
+  expiry_date: string | null;
+}
+
+export interface PharmacySale {
+  id: number;
+  sale_number: string;
+  sale_type: 'prescription' | 'walk_in';
+  prescription_id: number | null;
+  prescription_number?: string | null;
+  visit_id: number | null;
+  patient_id: number | null;
+  customer_name: string | null;
+  customer_phone: string | null;
+  customer_gender?: string | null;
+  customer_age?: number | null;
+  customer_type?: string | null;
+  customer_display?: string;
+  mrn?: string | null;
+  first_name?: string | null;
+  last_name?: string | null;
+  prescribing_doctor_name?: string | null;
+  invoice_id: number | null;
+  invoice_number?: string | null;
+  invoice_status?: string | null;
+  payment_status: 'pending_payment' | 'paid' | 'cancelled' | 'refunded';
+  dispense_status: 'pending' | 'ready_to_dispense' | 'partial' | 'dispensed' | 'cancelled';
+  subtotal: number;
+  discount_amount: number;
+  tax_amount: number;
+  total_amount: number;
+  paid_amount: number;
+  payment_method: string | null;
+  receipt_number: string | null;
+  notes: string | null;
+  created_by_name?: string | null;
+  cashier_name?: string | null;
+  dispensed_by_name?: string | null;
+  paid_at?: string | null;
+  dispensed_at?: string | null;
+  created_at: string;
+  items?: PharmacySaleItem[];
+  returns?: Array<{ id: number; return_number: string; status: string; total_refund_amount: number }>;
+}
+
+export interface PharmacyDispenseItem {
+  id: number;
+  dispense_record_id: number;
+  sale_item_id: number | null;
+  prescription_item_id: number | null;
+  medicine_id: number;
+  medicine_name: string;
+  generic_name: string;
+  prescribed_qty: number;
+  previously_dispensed_qty: number;
+  dispensed_now_qty: number;
+  remaining_qty: number;
+  batch_number: string | null;
+  expiry_date: string | null;
+  unit_price: number;
+  unit_cost: number;
+}
+
+export interface PharmacyDispenseRecord {
+  id: number;
+  dispense_number: string;
+  sale_id: number | null;
+  prescription_id: number | null;
+  patient_id: number | null;
+  customer_name: string | null;
+  prescribing_doctor_id: number | null;
+  prescribing_doctor_name: string | null;
+  prescribing_doctor_department: string | null;
+  prescribing_doctor_license: string | null;
+  dispensed_by: number;
+  dispensed_by_name: string;
+  dispensed_at: string;
+  total_cogs: number;
+  notes?: string | null;
+  items?: PharmacyDispenseItem[];
+}
+
 export interface Prescription {
   id: number;
-  visit_id: number;
+  prescription_number?: string | null;
+  prescription_type?: PrescriptionType | string;
+  urgency?: UrgencyLevel | string | null;
+  visit_id: number | null;
+  admission_id?: number | null;
+  bed_id?: number | null;
+  admission_number?: string | null;
+  ward_name?: string | null;
+  room_number?: string | null;
+  bed_number?: string | null;
   visit_number?: string | null;
   workflow_stage?: string | null;
   visit_status?: string | null;
+  diagnosis_code?: string | null;
+  diagnosis_text?: string | null;
   patient_id: number;
   mrn: string;
   first_name: string;
   last_name: string;
+  sex?: string;
+  date_of_birth?: string;
+  phone?: string | null;
   allergies: string | null;
   patient_type: string;
   doctor_name: string;
+  doctor_specialty?: string | null;
+  doctor_department?: string | null;
+  doctor_license?: string | null;
   invoice_id?: number | null;
   invoice_number: string | null;
   invoice_status: string | null;
+  expiry_date?: string | null;
+  is_expired?: boolean;
+  cancel_reason?: string | null;
+  discontinue_reason?: string | null;
+  discontinued_at?: string | null;
   status:
     | 'awaiting_stock_check'
     | 'pending_payment'
     | 'paid_ready_to_dispense'
     | 'pending'
     | 'partial'
+    | 'partially_dispensed'
     | 'dispensed'
-    | 'cancelled';
+    | 'expired'
+    | 'cancelled'
+    | 'discontinued';
   notes: string | null;
   created_at: string;
   items: PrescriptionItem[];
+  sales?: PharmacySale[];
+  dispense_history?: PharmacyDispenseRecord[];
 }
 
 export interface InvoiceItem {
@@ -458,18 +744,22 @@ export interface PaymentRecord {
 export interface Invoice {
   id: number;
   invoice_number: string;
-  patient_id: number;
-  mrn: string;
-  first_name: string;
-  last_name: string;
-  phone: string;
+  patient_id: number | null;
+  mrn: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  phone: string | null;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  source_type?: string | null;
   payer_type: string;
   payer_name: string | null;
   subtotal: number;
   discount_amount: number;
+  tax_amount?: number;
   total_amount: number;
   paid_amount: number;
-  status: 'unpaid' | 'partial' | 'paid' | 'credit_billed' | 'voided';
+  status: 'unpaid' | 'partial' | 'paid' | 'credit_billed' | 'voided' | 'refunded';
   notes: string | null;
   created_at: string;
   items: InvoiceItem[];
@@ -645,11 +935,17 @@ export interface MedicationOrder {
   admission_id: number;
   patient_id: number;
   medicine_id: number | null;
+  prescription_id?: number | null;
   medicine_name: string;
   dose: string;
   route: string;
   frequency: 'OD' | 'BID' | 'TID' | 'QID' | 'STAT' | 'PRN' | string;
   prn: number;
+  prn_condition?: string | null;
+  stop_review_at?: string | null;
+  discontinue_reason?: string | null;
+  discontinued_by_name?: string | null;
+  discontinued_at?: string | null;
   status: 'active' | 'stopped' | 'completed' | string;
   ordered_by_name?: string | null;
   created_at: string;
@@ -659,13 +955,23 @@ export interface WardRound {
   id: number;
   admission_id: number;
   patient_id: number;
+  bed_id?: number | null;
   doctor_id: number;
   doctor_name?: string | null;
+  round_type?: 'daily' | 'daily_round' | 'admission_note' | 'consultant_review' | 'night_cover' | 'pre_discharge' | string;
+  condition_status?: 'improving' | 'stable' | 'guarded' | 'critical' | string | null;
   subjective: string;
   objective: string;
   assessment: string;
   plan: string;
+  clinical_goals?: string | null;
+  discharge_readiness?: 'not_ready' | 'conditional' | 'ready' | string | null;
+  transfer_recommendation?: string | null;
+  note_status?: 'draft' | 'signed' | string;
+  signed_at?: string | null;
+  signed_by_name?: string | null;
   recorded_at: string;
+  created_at?: string;
 }
 
 export interface NursingNote {
@@ -706,6 +1012,16 @@ export interface IpdStatement {
     date_of_birth?: string;
     phone?: string;
     payer_name?: string | null;
+    doctor_licence?: string | null;
+  };
+  clinic?: {
+    name?: string;
+    legalName?: string;
+    address?: string;
+    phone?: string;
+    email?: string;
+    taxId?: string;
+    currencySymbol?: string;
   };
   invoices: Invoice[];
   deposits: PatientDeposit[];
@@ -714,6 +1030,12 @@ export interface IpdStatement {
   wardRounds?: WardRound[];
   nursingNotes?: NursingNote[];
   vitals?: IpdVitalRecord[];
+  labOrders?: LabOrder[];
+  imagingOrders?: ImagingOrder[];
+  prescriptions?: Prescription[];
+  diagnoses?: ClinicalDiagnosis[];
+  addenda?: ClinicalNoteAddendum[];
+  referrals?: ClinicalReferral[];
 }
 
 export interface DoctorBlock {
@@ -1425,6 +1747,272 @@ export interface BackupStatusResponse {
     activeSessions: number;
   };
 }
+
+export interface MedicineCategoryItem {
+  id: number;
+  code: string;
+  name: string;
+  description: string | null;
+  requires_prescription_default: number;
+  active: number;
+}
+
+export interface MedicineCatalogItem {
+  id: number;
+  code: string;
+  medicine_name: string | null;
+  generic_name: string;
+  brand_name: string | null;
+  category_id: number | null;
+  category: string;
+  category_label?: string | null;
+  strength: string;
+  form: string;
+  barcode: string | null;
+  manufacturer: string | null;
+  unit_of_measure: string | null;
+  purchase_price: number;
+  unit_price: number;
+  stock_qty: number;
+  dispensary_stock?: number;
+  main_store_stock?: number;
+  expired_stock?: number;
+  reorder_level: number;
+  max_stock_level?: number;
+  supplier_id: number | null;
+  supplier_name?: string | null;
+  storage_location: string | null;
+  classification: 'otc' | 'prescription_only' | 'controlled' | string;
+  prescription_required: number;
+  active: number;
+  status?: string;
+  batch_number: string;
+  expiry_date: string;
+  batches?: Array<{
+    item_id: number;
+    qty_on_hand: number;
+    batch_number: string;
+    expiry_date: string;
+    unit_cost: number;
+    location: string;
+  }>;
+}
+
+export interface SupplierItem {
+  id: number;
+  code: string;
+  name: string;
+  contact_person: string | null;
+  phone: string | null;
+  email: string | null;
+  address: string | null;
+  payment_terms: string | null;
+  license_number: string | null;
+  active: number;
+}
+
+export interface PharmacyPurchaseOrderItem {
+  id: number;
+  po_id: number;
+  medicine_id: number;
+  store_item_id: number | null;
+  code: string;
+  medicine_name: string | null;
+  generic_name: string;
+  strength: string;
+  ordered_qty: number;
+  received_qty: number;
+  unit_cost: number;
+  line_total: number;
+  batch_number: string | null;
+  expiry_date: string | null;
+}
+
+export interface PharmacyPurchaseOrder {
+  id: number;
+  po_number: string;
+  supplier_id: number | null;
+  supplier_name: string;
+  supplier_phone?: string | null;
+  payment_terms?: string | null;
+  order_date: string;
+  expected_date: string | null;
+  status: 'ordered' | 'partial' | 'received' | 'cancelled';
+  total_amount: number;
+  invoice_ref: string | null;
+  notes: string | null;
+  created_by_name?: string | null;
+  received_at: string | null;
+  created_at: string;
+  items: PharmacyPurchaseOrderItem[];
+}
+
+export interface PharmacyReturnItem {
+  id: number;
+  return_id: number;
+  sale_item_id: number;
+  medicine_id: number;
+  code: string;
+  medicine_name: string | null;
+  generic_name: string;
+  quantity: number;
+  unit_price: number;
+  refund_amount: number;
+  condition_status: 'good' | 'damaged' | 'expired' | 'contaminated';
+  restocked_qty: number;
+  batch_number: string | null;
+  expiry_date: string | null;
+}
+
+export interface PharmacyReturnRequest {
+  id: number;
+  return_number: string;
+  sale_id: number;
+  sale_number: string;
+  sale_type: string;
+  payment_method: string | null;
+  invoice_id: number | null;
+  invoice_number: string | null;
+  patient_id: number | null;
+  mrn: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  customer_name: string | null;
+  customer_display: string;
+  reason: string;
+  status: 'pending_approval' | 'approved' | 'rejected';
+  total_refund_amount: number;
+  restock_approved: number;
+  inspection_notes: string | null;
+  requested_by: number;
+  requested_by_name: string;
+  approved_by: number | null;
+  approved_by_name: string | null;
+  requested_at: string;
+  decided_at: string | null;
+  items: PharmacyReturnItem[];
+}
+
+export interface PharmacySettingsConfig {
+  taxRatePercent: number;
+  maxDiscountPercent: number;
+  allowWalkInOtcSales: boolean;
+  requirePrescriptionForRxOnly: boolean;
+  allowPartialDispensing: boolean;
+  allowManualPriceOverride: boolean;
+  allowReturnRestockOnlyIfGood: boolean;
+  expiryAlertDays: number;
+  prescriptionValidityDays: number;
+  defaultPaperSize: 'A4' | 'A5';
+  autoSendWalkInToCashier: boolean;
+  clinicTagline: string;
+}
+
+export interface PharmacyAnalyticsPayload {
+  range: { preset: string; from: string; to: string };
+  today: string;
+  metrics: {
+    readyToDispense: number;
+    pendingPayment: number;
+    dispensedToday: number;
+    lowStockCount: number;
+    expiringBatchesCount: number;
+    pendingRequisitions: number;
+    salesTodayCount: number;
+    revenueToday: number;
+    salesWeekCount: number;
+    revenueWeek: number;
+    salesMonthCount: number;
+    revenueMonth: number;
+    rangeSalesCount: number;
+    rangeRevenue: number;
+    rangeNetRevenue: number;
+    rangeCogs: number;
+    rangeGrossProfit: number;
+    rxSalesCount: number;
+    rxSalesRevenue: number;
+    walkInSalesCount: number;
+    walkInSalesRevenue: number;
+    pendingPrescriptions: number;
+    partiallyDispensedCount: number;
+    completedPrescriptions: number;
+    refundedSalesCount: number;
+    refundedAmount: number;
+    unitsDispensedToday: number;
+    outOfStockCount: number;
+    expiredBatchesCount: number;
+    inventoryValuation: number;
+    inventoryUnits: number;
+    pendingPoCount: number;
+    pendingReturnsCount: number;
+  };
+  charts: {
+    dailySalesTrend: Array<{
+      day: string;
+      rxRevenue: number;
+      walkInRevenue: number;
+      totalRevenue: number;
+      totalCogs: number;
+      txCount: number;
+    }>;
+    weeklyComparison: Array<{ label: string; revenue: number; txCount: number }>;
+    monthlyRevenue: Array<{ month: string; revenue: number; cogs: number; profit: number; txCount: number }>;
+    rxVsWalkIn: Array<{ type: string; count: number; revenue: number }>;
+    topSellingMedicines: Array<{
+      medicine_id: number;
+      code: string;
+      medicine_name: string;
+      generic_name: string;
+      units_sold: number;
+      revenue: number;
+      profit: number;
+    }>;
+    topCategories: Array<{ category: string; unitsSold: number; revenue: number }>;
+    paymentMethods: Array<{ method: string; txCount: number; amount: number }>;
+  };
+  alerts: Array<{
+    id: string;
+    severity: 'critical' | 'warning' | 'info';
+    title: string;
+    detail: string;
+    actionTab: string;
+  }>;
+  dispenseQueue: Array<{
+    id: number;
+    prescription_number?: string | null;
+    visit_id: number;
+    status: string;
+    created_at: string;
+    mrn: string;
+    first_name: string;
+    last_name: string;
+    doctor_name: string | null;
+    invoice_number: string | null;
+    invoice_status: string | null;
+    item_count: number;
+  }>;
+  lowStockMedicines: Array<{
+    id: number;
+    code: string;
+    medicine_name?: string | null;
+    generic_name: string;
+    strength: string;
+    form: string;
+    stock_qty: number;
+    reorder_level: number;
+  }>;
+  expiringBatches: Array<{
+    id: number;
+    batch_number: string;
+    location: string;
+    expiry_date: string;
+    qty_on_hand: number;
+    item_code: string;
+    item_name: string;
+    unit: string;
+  }>;
+}
+
 
 
 

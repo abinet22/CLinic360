@@ -430,12 +430,16 @@ async function initSqliteSchema(db: Database.Database) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       branch_id INTEGER NOT NULL DEFAULT 1,
       invoice_number TEXT NOT NULL UNIQUE,
-      patient_id INTEGER NOT NULL,
+      patient_id INTEGER NULL,
       visit_id INTEGER NULL,
+      customer_name TEXT NULL,
+      customer_phone TEXT NULL,
+      source_type TEXT NULL,
       payer_type TEXT NOT NULL DEFAULT 'self-pay',
       payer_name TEXT NULL,
       subtotal REAL NOT NULL DEFAULT 0,
       discount_amount REAL NOT NULL DEFAULT 0,
+      tax_amount REAL NOT NULL DEFAULT 0,
       total_amount REAL NOT NULL DEFAULT 0,
       paid_amount REAL NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'unpaid',
@@ -462,8 +466,8 @@ async function initSqliteSchema(db: Database.Database) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       branch_id INTEGER NOT NULL DEFAULT 1,
       invoice_id INTEGER NOT NULL,
-      patient_id INTEGER NOT NULL,
-      shift_id INTEGER NOT NULL,
+      patient_id INTEGER NULL,
+      shift_id INTEGER NULL,
       amount REAL NOT NULL,
       payment_method TEXT NOT NULL DEFAULT 'cash',
       reference_number TEXT NULL,
@@ -479,7 +483,7 @@ async function initSqliteSchema(db: Database.Database) {
       receipt_number TEXT NOT NULL UNIQUE,
       payment_id INTEGER NOT NULL,
       invoice_id INTEGER NOT NULL,
-      patient_id INTEGER NOT NULL,
+      patient_id INTEGER NULL,
       amount REAL NOT NULL,
       payment_method TEXT NOT NULL,
       reprint_count INTEGER NOT NULL DEFAULT 0,
@@ -507,11 +511,13 @@ async function initSqliteSchema(db: Database.Database) {
 
     CREATE TABLE IF NOT EXISTS lab_orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      visit_id INTEGER NOT NULL,
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
       patient_id INTEGER NOT NULL,
       test_id INTEGER NOT NULL,
       invoice_id INTEGER NULL,
       ordered_by INTEGER NOT NULL,
+      urgency TEXT NOT NULL DEFAULT 'routine',
       sample_barcode TEXT NULL,
       collected_by INTEGER NULL,
       collected_at TEXT NULL,
@@ -536,11 +542,13 @@ async function initSqliteSchema(db: Database.Database) {
 
     CREATE TABLE IF NOT EXISTS imaging_orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      visit_id INTEGER NOT NULL,
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
       patient_id INTEGER NOT NULL,
       catalog_id INTEGER NOT NULL,
       invoice_id INTEGER NULL,
       ordered_by INTEGER NOT NULL,
+      urgency TEXT NOT NULL DEFAULT 'routine',
       clinical_question TEXT NULL,
       pregnancy_checked INTEGER NOT NULL DEFAULT 0,
       exam_notes TEXT NULL,
@@ -560,16 +568,28 @@ async function initSqliteSchema(db: Database.Database) {
 
     CREATE TABLE IF NOT EXISTS prescriptions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      visit_id INTEGER NOT NULL,
+      prescription_number TEXT NULL,
+      prescription_type TEXT NOT NULL DEFAULT 'OUTPATIENT',
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
+      bed_id INTEGER NULL,
       patient_id INTEGER NOT NULL,
       doctor_id INTEGER NOT NULL,
       invoice_id INTEGER NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       allergy_override_reason TEXT NULL,
       notes TEXT NULL,
+      expiry_date TEXT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NULL,
       dispensed_at TEXT NULL,
       dispensed_by INTEGER NULL,
+      cancelled_at TEXT NULL,
+      cancelled_by INTEGER NULL,
+      cancel_reason TEXT NULL,
+      discontinued_at TEXT NULL,
+      discontinued_by INTEGER NULL,
+      discontinue_reason TEXT NULL,
       FOREIGN KEY (visit_id) REFERENCES visits(id),
       FOREIGN KEY (patient_id) REFERENCES patients(id)
     );
@@ -1065,7 +1085,7 @@ async function initSqliteSchema(db: Database.Database) {
       original_payment_id INTEGER NULL,
       receipt_id INTEGER NULL,
       invoice_id INTEGER NOT NULL,
-      patient_id INTEGER NOT NULL,
+      patient_id INTEGER NULL,
       amount REAL NOT NULL,
       payment_method TEXT NOT NULL,
       shift_id INTEGER NULL,
@@ -1433,8 +1453,246 @@ async function initSqliteSchema(db: Database.Database) {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
 
+    CREATE TABLE IF NOT EXISTS medicine_categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT NULL,
+      requires_prescription_default INTEGER NOT NULL DEFAULT 1,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      contact_person TEXT NULL,
+      phone TEXT NULL,
+      email TEXT NULL,
+      address TEXT NULL,
+      payment_terms TEXT NULL DEFAULT 'Net 30',
+      license_number TEXT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_purchase_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      po_number TEXT NOT NULL UNIQUE,
+      supplier_id INTEGER NULL,
+      supplier_name TEXT NOT NULL,
+      order_date TEXT NOT NULL,
+      expected_date TEXT NULL,
+      status TEXT NOT NULL DEFAULT 'ordered',
+      total_amount REAL NOT NULL DEFAULT 0,
+      invoice_ref TEXT NULL,
+      notes TEXT NULL,
+      created_by INTEGER NOT NULL,
+      approved_by INTEGER NULL,
+      received_at TEXT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_purchase_order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      po_id INTEGER NOT NULL,
+      medicine_id INTEGER NOT NULL,
+      store_item_id INTEGER NULL,
+      ordered_qty INTEGER NOT NULL,
+      received_qty INTEGER NOT NULL DEFAULT 0,
+      unit_cost REAL NOT NULL DEFAULT 0,
+      batch_number TEXT NULL,
+      expiry_date TEXT NULL,
+      line_total REAL NOT NULL DEFAULT 0,
+      FOREIGN KEY (po_id) REFERENCES pharmacy_purchase_orders(id),
+      FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_sales (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_number TEXT NOT NULL UNIQUE,
+      sale_type TEXT NOT NULL DEFAULT 'prescription',
+      prescription_id INTEGER NULL,
+      visit_id INTEGER NULL,
+      patient_id INTEGER NULL,
+      customer_name TEXT NULL,
+      customer_phone TEXT NULL,
+      customer_gender TEXT NULL,
+      customer_age INTEGER NULL,
+      customer_type TEXT NULL DEFAULT 'walk_in',
+      invoice_id INTEGER NULL UNIQUE,
+      payment_status TEXT NOT NULL DEFAULT 'pending_payment',
+      dispense_status TEXT NOT NULL DEFAULT 'pending',
+      subtotal REAL NOT NULL DEFAULT 0,
+      discount_amount REAL NOT NULL DEFAULT 0,
+      tax_amount REAL NOT NULL DEFAULT 0,
+      total_amount REAL NOT NULL DEFAULT 0,
+      paid_amount REAL NOT NULL DEFAULT 0,
+      payment_method TEXT NULL,
+      receipt_number TEXT NULL,
+      allergy_override_reason TEXT NULL,
+      notes TEXT NULL,
+      created_by INTEGER NOT NULL,
+      cashier_id INTEGER NULL,
+      dispensed_by INTEGER NULL,
+      paid_at TEXT NULL,
+      dispensed_at TEXT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (prescription_id) REFERENCES prescriptions(id),
+      FOREIGN KEY (patient_id) REFERENCES patients(id),
+      FOREIGN KEY (invoice_id) REFERENCES invoices(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_sale_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_id INTEGER NOT NULL,
+      prescription_item_id INTEGER NULL,
+      medicine_id INTEGER NOT NULL,
+      medicine_name TEXT NOT NULL,
+      generic_name TEXT NOT NULL,
+      code TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_price REAL NOT NULL DEFAULT 0,
+      purchase_cost REAL NOT NULL DEFAULT 0,
+      discount_amount REAL NOT NULL DEFAULT 0,
+      tax_amount REAL NOT NULL DEFAULT 0,
+      line_total REAL NOT NULL DEFAULT 0,
+      dispensed_qty INTEGER NOT NULL DEFAULT 0,
+      returned_qty INTEGER NOT NULL DEFAULT 0,
+      batch_number TEXT NULL,
+      expiry_date TEXT NULL,
+      notes TEXT NULL,
+      FOREIGN KEY (sale_id) REFERENCES pharmacy_sales(id),
+      FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_dispense_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      dispense_number TEXT NOT NULL UNIQUE,
+      sale_id INTEGER NULL,
+      prescription_id INTEGER NULL,
+      patient_id INTEGER NULL,
+      customer_name TEXT NULL,
+      prescribing_doctor_id INTEGER NULL,
+      prescribing_doctor_name TEXT NULL,
+      prescribing_doctor_department TEXT NULL,
+      prescribing_doctor_license TEXT NULL,
+      dispensed_by INTEGER NOT NULL,
+      dispensed_by_name TEXT NOT NULL,
+      dispensed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      total_cogs REAL NOT NULL DEFAULT 0,
+      notes TEXT NULL,
+      FOREIGN KEY (sale_id) REFERENCES pharmacy_sales(id),
+      FOREIGN KEY (prescription_id) REFERENCES prescriptions(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_dispense_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      dispense_record_id INTEGER NOT NULL,
+      sale_item_id INTEGER NULL,
+      prescription_item_id INTEGER NULL,
+      medicine_id INTEGER NOT NULL,
+      medicine_name TEXT NOT NULL,
+      generic_name TEXT NOT NULL,
+      prescribed_qty INTEGER NOT NULL DEFAULT 0,
+      previously_dispensed_qty INTEGER NOT NULL DEFAULT 0,
+      dispensed_now_qty INTEGER NOT NULL,
+      remaining_qty INTEGER NOT NULL DEFAULT 0,
+      batch_number TEXT NULL,
+      expiry_date TEXT NULL,
+      unit_price REAL NOT NULL DEFAULT 0,
+      unit_cost REAL NOT NULL DEFAULT 0,
+      FOREIGN KEY (dispense_record_id) REFERENCES pharmacy_dispense_records(id),
+      FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_returns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_number TEXT NOT NULL UNIQUE,
+      sale_id INTEGER NOT NULL,
+      invoice_id INTEGER NULL,
+      patient_id INTEGER NULL,
+      customer_name TEXT NULL,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_approval',
+      total_refund_amount REAL NOT NULL DEFAULT 0,
+      restock_approved INTEGER NOT NULL DEFAULT 0,
+      inspection_notes TEXT NULL,
+      credit_note_id INTEGER NULL,
+      requested_by INTEGER NOT NULL,
+      approved_by INTEGER NULL,
+      processed_by INTEGER NULL,
+      requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+      decided_at TEXT NULL,
+      refunded_at TEXT NULL,
+      FOREIGN KEY (sale_id) REFERENCES pharmacy_sales(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pharmacy_return_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_id INTEGER NOT NULL,
+      sale_item_id INTEGER NOT NULL,
+      medicine_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_price REAL NOT NULL DEFAULT 0,
+      refund_amount REAL NOT NULL DEFAULT 0,
+      condition_status TEXT NOT NULL DEFAULT 'good',
+      restocked_qty INTEGER NOT NULL DEFAULT 0,
+      batch_number TEXT NULL,
+      expiry_date TEXT NULL,
+      FOREIGN KEY (return_id) REFERENCES pharmacy_returns(id),
+      FOREIGN KEY (sale_item_id) REFERENCES pharmacy_sale_items(id),
+      FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS clinical_diagnoses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
+      patient_id INTEGER NOT NULL,
+      icd_code TEXT NULL,
+      description TEXT NOT NULL,
+      diagnosis_type TEXT NOT NULL DEFAULT 'primary',
+      clinical_status TEXT NOT NULL DEFAULT 'active',
+      recorded_by INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (patient_id) REFERENCES patients(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS clinical_note_addenda (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT NOT NULL,
+      entity_id INTEGER NOT NULL,
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
+      patient_id INTEGER NOT NULL,
+      addendum_text TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      author_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (patient_id) REFERENCES patients(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS clinical_referrals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      visit_id INTEGER NULL,
+      admission_id INTEGER NULL,
+      patient_id INTEGER NOT NULL,
+      ordered_by INTEGER NOT NULL,
+      referral_type TEXT NOT NULL DEFAULT 'specialist',
+      target_specialty TEXT NOT NULL,
+      target_doctor_id INTEGER NULL,
+      urgency TEXT NOT NULL DEFAULT 'routine',
+      reason TEXT NOT NULL,
+      clinical_summary TEXT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (patient_id) REFERENCES patients(id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_invoices_patient ON invoices(patient_id, status);
-    CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id, workflow_stage);
     CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
     CREATE INDEX IF NOT EXISTS idx_queue_dept_status ON queue_tickets(department, status);
     CREATE INDEX IF NOT EXISTS idx_hr_att_emp_date ON hr_attendance(employee_id, attendance_date);
@@ -1442,6 +1700,14 @@ async function initSqliteSchema(db: Database.Database) {
     CREATE INDEX IF NOT EXISTS idx_doc_assign_visit ON doctor_assignments(visit_id);
     CREATE INDEX IF NOT EXISTS idx_doc_assign_doctor ON doctor_assignments(doctor_id, status);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_phm_sales_type_status ON pharmacy_sales(sale_type, payment_status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_phm_sales_rx ON pharmacy_sales(prescription_id);
+    CREATE INDEX IF NOT EXISTS idx_phm_sale_items_med ON pharmacy_sale_items(medicine_id);
+    CREATE INDEX IF NOT EXISTS idx_phm_dispense_rx ON pharmacy_dispense_records(prescription_id, dispensed_at);
+    CREATE INDEX IF NOT EXISTS idx_phm_returns_sale ON pharmacy_returns(sale_id, status);
+    CREATE INDEX IF NOT EXISTS idx_clinical_diag_visit ON clinical_diagnoses(visit_id, admission_id);
+    CREATE INDEX IF NOT EXISTS idx_clinical_addenda_entity ON clinical_note_addenda(entity_type, entity_id);
+    CREATE INDEX IF NOT EXISTS idx_clinical_referrals_pat ON clinical_referrals(patient_id, status);
   `);
 
   // Safe migrations for pre-existing clinic360.db files
@@ -1523,10 +1789,90 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'leave_requests', 'employee_id INTEGER NULL');
   safeAddColumn(db, 'leave_requests', 'decision_note TEXT NULL');
   safeAddColumn(db, 'notifications', 'target_user_id INTEGER NULL');
+  safeAddColumn(db, 'invoices', 'customer_name TEXT NULL');
+  safeAddColumn(db, 'invoices', 'customer_phone TEXT NULL');
+  safeAddColumn(db, 'invoices', 'source_type TEXT NULL');
+  safeAddColumn(db, 'invoices', 'tax_amount REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'medicines', 'medicine_name TEXT NULL');
+  safeAddColumn(db, 'medicines', 'brand_name TEXT NULL');
+  safeAddColumn(db, 'medicines', 'category_id INTEGER NULL');
+  safeAddColumn(db, 'medicines', "category TEXT NOT NULL DEFAULT 'General'");
+  safeAddColumn(db, 'medicines', 'barcode TEXT NULL');
+  safeAddColumn(db, 'medicines', 'manufacturer TEXT NULL');
+  safeAddColumn(db, 'medicines', "unit_of_measure TEXT NOT NULL DEFAULT 'Tablet'");
+  safeAddColumn(db, 'medicines', 'purchase_price REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'medicines', 'max_stock_level INTEGER NOT NULL DEFAULT 500');
+  safeAddColumn(db, 'medicines', 'supplier_id INTEGER NULL');
+  safeAddColumn(db, 'medicines', "storage_location TEXT NOT NULL DEFAULT 'Dispensary Shelf A'");
+  safeAddColumn(db, 'medicines', "classification TEXT NOT NULL DEFAULT 'prescription_only'");
+  safeAddColumn(db, 'medicines', 'prescription_required INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn(db, 'medicines', 'active INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn(db, 'medicines', "status TEXT NOT NULL DEFAULT 'active'");
+  safeAddColumn(db, 'medicines', 'updated_at TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'prescription_number TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'expiry_date TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'route TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'pending_billed_qty INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'prescription_items', "item_status TEXT NOT NULL DEFAULT 'pending'");
+  safeAddColumn(db, 'prescription_items', 'start_at TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'prn_condition TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'stop_review_at TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'discontinued_at TEXT NULL');
+  safeAddColumn(db, 'prescription_items', 'discontinue_reason TEXT NULL');
+
+  // Doctor Consultation, Inpatient Care & Structured E-Prescribing schema extensions
+  safeAddColumn(db, 'patients', 'chronic_conditions TEXT NULL');
+  safeAddColumn(db, 'visits', "note_status TEXT NOT NULL DEFAULT 'draft'");
+  safeAddColumn(db, 'visits', 'signed_by INTEGER NULL');
+  safeAddColumn(db, 'visits', 'signed_at TEXT NULL');
+  safeAddColumn(db, 'visits', 'clinical_goals TEXT NULL');
+  safeAddColumn(db, 'lab_orders', 'admission_id INTEGER NULL');
+  safeAddColumn(db, 'lab_orders', "urgency TEXT NOT NULL DEFAULT 'routine'");
+  safeAddColumn(db, 'imaging_orders', 'admission_id INTEGER NULL');
+  safeAddColumn(db, 'imaging_orders', "urgency TEXT NOT NULL DEFAULT 'routine'");
+  safeAddColumn(db, 'prescriptions', "prescription_type TEXT NOT NULL DEFAULT 'OUTPATIENT'");
+  safeAddColumn(db, 'prescriptions', 'admission_id INTEGER NULL');
+  safeAddColumn(db, 'prescriptions', 'bed_id INTEGER NULL');
+  safeAddColumn(db, 'prescriptions', 'cancelled_at TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'cancelled_by INTEGER NULL');
+  safeAddColumn(db, 'prescriptions', 'cancel_reason TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'discontinued_at TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'discontinued_by INTEGER NULL');
+  safeAddColumn(db, 'prescriptions', 'discontinue_reason TEXT NULL');
+  safeAddColumn(db, 'prescriptions', 'updated_at TEXT NULL');
+  safeAddColumn(db, 'admissions', 'attending_doctor_id INTEGER NULL');
+  safeAddColumn(db, 'admissions', "acuity_level TEXT NOT NULL DEFAULT 'stable'");
+  safeAddColumn(db, 'admissions', 'discharge_condition TEXT NULL');
+  safeAddColumn(db, 'admissions', 'discharge_instructions TEXT NULL');
+  safeAddColumn(db, 'admissions', 'discharge_medications_note TEXT NULL');
+  safeAddColumn(db, 'admissions', 'follow_up_date TEXT NULL');
+  safeAddColumn(db, 'admissions', 'discharge_signed_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'discharge_signed_at TEXT NULL');
+  safeAddColumn(db, 'beds', 'room_number TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', "round_type TEXT NOT NULL DEFAULT 'daily_round'");
+  safeAddColumn(db, 'ward_rounds', 'condition_status TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', 'clinical_goals TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', 'discharge_readiness TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', 'transfer_recommendation TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', "note_status TEXT NOT NULL DEFAULT 'signed'");
+  safeAddColumn(db, 'ward_rounds', 'signed_by INTEGER NULL');
+  safeAddColumn(db, 'ward_rounds', 'signed_at TEXT NULL');
+  safeAddColumn(db, 'ward_rounds', 'bed_id INTEGER NULL');
+  safeAddColumn(db, 'medication_orders', 'prn_condition TEXT NULL');
+  safeAddColumn(db, 'medication_orders', 'stop_review_at TEXT NULL');
+  safeAddColumn(db, 'medication_orders', 'prescription_id INTEGER NULL');
+  safeAddColumn(db, 'medication_orders', 'discontinue_reason TEXT NULL');
+  safeAddColumn(db, 'medication_orders', 'discontinued_by INTEGER NULL');
+  safeAddColumn(db, 'medication_orders', 'discontinued_at TEXT NULL');
   try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id, workflow_stage)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_rx_admission ON prescriptions(admission_id, prescription_type)');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_users_employee_id ON users(employee_id)');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_emp_one_account ON users(employee_id) WHERE employee_id IS NOT NULL AND exception_approved = 0');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_medicines_barcode ON medicines(barcode)');
+    db.exec("UPDATE admissions SET attending_doctor_id = admitting_doctor_id WHERE attending_doctor_id IS NULL");
+    db.exec("UPDATE beds SET room_number = 'RM-' || printf('%02d', ((id - 1) / 2) + 1) WHERE room_number IS NULL");
   } catch {
     // ignore index warning
   }
@@ -1609,6 +1955,277 @@ async function initSqliteSchema(db: Database.Database) {
     `);
     db.pragma('foreign_keys = ON');
   }
+
+  // Allow invoices/payments/receipts/credit_notes patient_id to be NULL for Walk-In Pharmacy customers on existing DBs
+  const invCols = db.prepare('PRAGMA table_info(invoices)').all() as Array<{ name: string; notnull: number }>;
+  const invPatCol = invCols.find((c) => c.name === 'patient_id');
+  if (invPatCol && invPatCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE invoices_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        branch_id INTEGER NOT NULL DEFAULT 1,
+        invoice_number TEXT NOT NULL UNIQUE,
+        patient_id INTEGER NULL,
+        visit_id INTEGER NULL,
+        customer_name TEXT NULL,
+        customer_phone TEXT NULL,
+        source_type TEXT NULL,
+        payer_type TEXT NOT NULL DEFAULT 'self-pay',
+        payer_name TEXT NULL,
+        subtotal REAL NOT NULL DEFAULT 0,
+        discount_amount REAL NOT NULL DEFAULT 0,
+        tax_amount REAL NOT NULL DEFAULT 0,
+        total_amount REAL NOT NULL DEFAULT 0,
+        paid_amount REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'unpaid',
+        notes TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_by INTEGER NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (patient_id) REFERENCES patients(id)
+      );
+      INSERT INTO invoices_migr (id, branch_id, invoice_number, patient_id, visit_id, customer_name, customer_phone, source_type, payer_type, payer_name, subtotal, discount_amount, tax_amount, total_amount, paid_amount, status, notes, created_at, created_by, updated_at)
+      SELECT id, branch_id, invoice_number, patient_id, visit_id, customer_name, customer_phone, source_type, payer_type, payer_name, subtotal, discount_amount, COALESCE(tax_amount, 0), total_amount, paid_amount, status, notes, created_at, created_by, updated_at FROM invoices;
+      DROP TABLE invoices;
+      ALTER TABLE invoices_migr RENAME TO invoices;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const payCols = db.prepare('PRAGMA table_info(payments)').all() as Array<{ name: string; notnull: number }>;
+  const payPatCol = payCols.find((c) => c.name === 'patient_id');
+  const payShiftCol = payCols.find((c) => c.name === 'shift_id');
+  if ((payPatCol && payPatCol.notnull === 1) || (payShiftCol && payShiftCol.notnull === 1)) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE payments_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        branch_id INTEGER NOT NULL DEFAULT 1,
+        invoice_id INTEGER NOT NULL,
+        patient_id INTEGER NULL,
+        shift_id INTEGER NULL,
+        amount REAL NOT NULL,
+        payment_method TEXT NOT NULL DEFAULT 'cash',
+        reference_number TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'completed',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_by INTEGER NOT NULL,
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id),
+        FOREIGN KEY (shift_id) REFERENCES cashier_shifts(id)
+      );
+      INSERT INTO payments_migr (id, branch_id, invoice_id, patient_id, shift_id, amount, payment_method, reference_number, status, created_at, created_by)
+      SELECT id, branch_id, invoice_id, patient_id, shift_id, amount, payment_method, reference_number, status, created_at, created_by FROM payments;
+      DROP TABLE payments;
+      ALTER TABLE payments_migr RENAME TO payments;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const rcpCols = db.prepare('PRAGMA table_info(receipts)').all() as Array<{ name: string; notnull: number }>;
+  const rcpPatCol = rcpCols.find((c) => c.name === 'patient_id');
+  if (rcpPatCol && rcpPatCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE receipts_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_number TEXT NOT NULL UNIQUE,
+        payment_id INTEGER NOT NULL,
+        invoice_id INTEGER NOT NULL,
+        patient_id INTEGER NULL,
+        amount REAL NOT NULL,
+        payment_method TEXT NOT NULL,
+        reprint_count INTEGER NOT NULL DEFAULT 0,
+        issued_at TEXT NOT NULL DEFAULT (datetime('now')),
+        issued_by INTEGER NOT NULL,
+        FOREIGN KEY (payment_id) REFERENCES payments(id),
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id)
+      );
+      INSERT INTO receipts_migr (id, receipt_number, payment_id, invoice_id, patient_id, amount, payment_method, reprint_count, issued_at, issued_by)
+      SELECT id, receipt_number, payment_id, invoice_id, patient_id, amount, payment_method, reprint_count, issued_at, issued_by FROM receipts;
+      DROP TABLE receipts;
+      ALTER TABLE receipts_migr RENAME TO receipts;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const cnCols = db.prepare('PRAGMA table_info(credit_notes)').all() as Array<{ name: string; notnull: number }>;
+  const cnPatCol = cnCols.find((c) => c.name === 'patient_id');
+  if (cnPatCol && cnPatCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE credit_notes_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        credit_note_number TEXT NOT NULL UNIQUE,
+        original_payment_id INTEGER NULL,
+        receipt_id INTEGER NULL,
+        invoice_id INTEGER NOT NULL,
+        patient_id INTEGER NULL,
+        amount REAL NOT NULL,
+        payment_method TEXT NOT NULL,
+        shift_id INTEGER NULL,
+        journal_entry_id INTEGER NULL,
+        reason TEXT NOT NULL,
+        created_by INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id),
+        FOREIGN KEY (patient_id) REFERENCES patients(id)
+      );
+      INSERT INTO credit_notes_migr (id, credit_note_number, original_payment_id, receipt_id, invoice_id, patient_id, amount, payment_method, shift_id, journal_entry_id, reason, created_by, created_at)
+      SELECT id, credit_note_number, original_payment_id, receipt_id, invoice_id, patient_id, amount, payment_method, shift_id, journal_entry_id, reason, created_by, created_at FROM credit_notes;
+      DROP TABLE credit_notes;
+      ALTER TABLE credit_notes_migr RENAME TO credit_notes;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  // Allow prescriptions, lab_orders, and imaging_orders visit_id to be NULL for direct Inpatient orders on existing DBs
+  const rxCols = db.prepare('PRAGMA table_info(prescriptions)').all() as Array<{ name: string; notnull: number }>;
+  const rxVisitCol = rxCols.find((c) => c.name === 'visit_id');
+  if (rxVisitCol && rxVisitCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE prescriptions_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        prescription_number TEXT NULL,
+        prescription_type TEXT NOT NULL DEFAULT 'OUTPATIENT',
+        visit_id INTEGER NULL,
+        admission_id INTEGER NULL,
+        bed_id INTEGER NULL,
+        patient_id INTEGER NOT NULL,
+        doctor_id INTEGER NOT NULL,
+        invoice_id INTEGER NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        allergy_override_reason TEXT NULL,
+        notes TEXT NULL,
+        expiry_date TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NULL,
+        dispensed_at TEXT NULL,
+        dispensed_by INTEGER NULL,
+        cancelled_at TEXT NULL,
+        cancelled_by INTEGER NULL,
+        cancel_reason TEXT NULL,
+        discontinued_at TEXT NULL,
+        discontinued_by INTEGER NULL,
+        discontinue_reason TEXT NULL,
+        FOREIGN KEY (visit_id) REFERENCES visits(id),
+        FOREIGN KEY (patient_id) REFERENCES patients(id)
+      );
+      INSERT INTO prescriptions_migr (
+        id, prescription_number, prescription_type, visit_id, admission_id, bed_id, patient_id, doctor_id,
+        invoice_id, status, allergy_override_reason, notes, expiry_date, created_at, updated_at,
+        dispensed_at, dispensed_by, cancelled_at, cancelled_by, cancel_reason, discontinued_at, discontinued_by, discontinue_reason
+      )
+      SELECT
+        id, prescription_number, COALESCE(prescription_type, 'OUTPATIENT'), visit_id, admission_id, bed_id, patient_id, doctor_id,
+        invoice_id, COALESCE(status, 'pending'), allergy_override_reason, notes, expiry_date, COALESCE(created_at, datetime('now')), updated_at,
+        dispensed_at, dispensed_by, cancelled_at, cancelled_by, cancel_reason, discontinued_at, discontinued_by, discontinue_reason
+      FROM prescriptions;
+      DROP TABLE prescriptions;
+      ALTER TABLE prescriptions_migr RENAME TO prescriptions;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const labCols = db.prepare('PRAGMA table_info(lab_orders)').all() as Array<{ name: string; notnull: number }>;
+  const labVisitCol = labCols.find((c) => c.name === 'visit_id');
+  if (labVisitCol && labVisitCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE lab_orders_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        visit_id INTEGER NULL,
+        admission_id INTEGER NULL,
+        patient_id INTEGER NOT NULL,
+        test_id INTEGER NOT NULL,
+        invoice_id INTEGER NULL,
+        ordered_by INTEGER NOT NULL,
+        urgency TEXT NOT NULL DEFAULT 'routine',
+        sample_barcode TEXT NULL,
+        collected_by INTEGER NULL,
+        collected_at TEXT NULL,
+        result_value TEXT NULL,
+        previous_result_value TEXT NULL,
+        abnormal_flag TEXT NULL,
+        result_notes TEXT NULL,
+        panel_results_json TEXT NULL,
+        rejection_reason TEXT NULL,
+        amend_reason TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'ordered',
+        entered_by INTEGER NULL,
+        verified_by INTEGER NULL,
+        critical_ack_by INTEGER NULL,
+        critical_ack_at TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        verified_at TEXT NULL,
+        FOREIGN KEY (visit_id) REFERENCES visits(id),
+        FOREIGN KEY (patient_id) REFERENCES patients(id),
+        FOREIGN KEY (test_id) REFERENCES lab_tests(id)
+      );
+      INSERT INTO lab_orders_migr (
+        id, visit_id, admission_id, patient_id, test_id, invoice_id, ordered_by, urgency,
+        sample_barcode, collected_by, collected_at, result_value, previous_result_value, abnormal_flag,
+        result_notes, panel_results_json, rejection_reason, amend_reason, status, entered_by, verified_by,
+        critical_ack_by, critical_ack_at, created_at, verified_at
+      )
+      SELECT
+        id, visit_id, admission_id, patient_id, test_id, invoice_id, ordered_by, COALESCE(urgency, 'routine'),
+        sample_barcode, collected_by, collected_at, result_value, previous_result_value, abnormal_flag,
+        result_notes, panel_results_json, rejection_reason, amend_reason, COALESCE(status, 'ordered'), entered_by, verified_by,
+        critical_ack_by, critical_ack_at, COALESCE(created_at, datetime('now')), verified_at
+      FROM lab_orders;
+      DROP TABLE lab_orders;
+      ALTER TABLE lab_orders_migr RENAME TO lab_orders;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const imgCols = db.prepare('PRAGMA table_info(imaging_orders)').all() as Array<{ name: string; notnull: number }>;
+  const imgVisitCol = imgCols.find((c) => c.name === 'visit_id');
+  if (imgVisitCol && imgVisitCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE imaging_orders_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        visit_id INTEGER NULL,
+        admission_id INTEGER NULL,
+        patient_id INTEGER NOT NULL,
+        catalog_id INTEGER NOT NULL,
+        invoice_id INTEGER NULL,
+        ordered_by INTEGER NOT NULL,
+        urgency TEXT NOT NULL DEFAULT 'routine',
+        clinical_question TEXT NULL,
+        pregnancy_checked INTEGER NOT NULL DEFAULT 0,
+        exam_notes TEXT NULL,
+        findings TEXT NULL,
+        impression TEXT NULL,
+        addendum TEXT NULL,
+        repeat_reason TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'ordered',
+        performed_by INTEGER NULL,
+        reported_by INTEGER NULL,
+        finalised_at TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (visit_id) REFERENCES visits(id),
+        FOREIGN KEY (patient_id) REFERENCES patients(id),
+        FOREIGN KEY (catalog_id) REFERENCES imaging_catalog(id)
+      );
+      INSERT INTO imaging_orders_migr (
+        id, visit_id, admission_id, patient_id, catalog_id, invoice_id, ordered_by, urgency,
+        clinical_question, pregnancy_checked, exam_notes, findings, impression, addendum,
+        repeat_reason, status, performed_by, reported_by, finalised_at, created_at
+      )
+      SELECT
+        id, visit_id, admission_id, patient_id, catalog_id, invoice_id, ordered_by, COALESCE(urgency, 'routine'),
+        clinical_question, COALESCE(pregnancy_checked, 0), exam_notes, findings, impression, addendum,
+        repeat_reason, COALESCE(status, 'ordered'), performed_by, reported_by, finalised_at, COALESCE(created_at, datetime('now'))
+      FROM imaging_orders;
+      DROP TABLE imaging_orders;
+      ALTER TABLE imaging_orders_migr RENAME TO imaging_orders;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
 }
 
 async function ensureExtraPermissionsAndSeeds() {
@@ -1684,6 +2301,13 @@ async function ensureExtraPermissionsAndSeeds() {
     ['billing.report.own', 'Cashier', 'View own cashier daily payment collection report'],
     ['admin.config.manage', 'Administration', 'Configure clinic departments, specialties, rooms, clinical rules, and system policies'],
     ['admin.backup.manage', 'Administration', 'Inspect database backup status, integrity verification, and maintenance tasks'],
+    ['pharmacy.sale.walkin', 'Pharmacy', 'Create walk-in customer OTC pharmacy sales and send bills to Cashier'],
+    ['pharmacy.medicine.manage', 'Pharmacy', 'Create, update, import, and manage medicine catalog and categories'],
+    ['pharmacy.po.manage', 'Pharmacy', 'Manage suppliers, pharmacy purchase orders, and stock receiving'],
+    ['pharmacy.return.request', 'Pharmacy', 'Submit pharmacy customer return and refund requests with item inspection'],
+    ['pharmacy.return.approve', 'Pharmacy', 'Approve or reject pharmacy return/refund requests and issue credit notes'],
+    ['pharmacy.report.view', 'Pharmacy', 'View pharmacy analytics, sales trends, stock movement, and profitability reports'],
+    ['pharmacy.settings.manage', 'Pharmacy', 'Configure pharmacy tax/discount rules, printing defaults, and Rx-only restrictions'],
   ];
 
   for (const [code, module, description] of extraPerms) {
@@ -1975,6 +2599,45 @@ async function ensureExtraPermissionsAndSeeds() {
     await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v4_applied', '1')");
   }
 
+  const rbacV5Applied = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'rbac_defaults_v5_applied'"
+  );
+  if (!rbacV5Applied) {
+    const v5Bindings: Record<string, string[]> = {
+      PHA: [
+        'pharmacy.sale.walkin',
+        'pharmacy.medicine.manage',
+        'pharmacy.po.manage',
+        'pharmacy.return.request',
+        'pharmacy.report.view',
+        'billing.receipt.print',
+      ],
+      STO: ['pharmacy.medicine.manage', 'pharmacy.po.manage', 'pharmacy.report.view'],
+      ACC: ['pharmacy.return.approve', 'pharmacy.report.view'],
+      MGR: ['pharmacy.return.approve', 'pharmacy.report.view', 'pharmacy.settings.manage'],
+    };
+    for (const [roleCode, permCodes] of Object.entries(v5Bindings)) {
+      const role = await queryOne<{ id: number }>('SELECT id FROM roles WHERE code = ?', [roleCode]);
+      if (!role) continue;
+      for (const pCode of permCodes) {
+        const perm = await queryOne<{ id: number }>('SELECT id FROM permissions WHERE code = ?', [pCode]);
+        if (!perm) continue;
+        const exists = await queryOne('SELECT 1 FROM role_permissions WHERE role_id = ? AND permission_id = ?', [
+          role.id,
+          perm.id,
+        ]);
+        if (!exists) {
+          await execute('INSERT INTO role_permissions (role_id, permission_id, scope) VALUES (?, ?, ?)', [
+            role.id,
+            perm.id,
+            'all',
+          ]);
+        }
+      }
+    }
+    await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v5_applied', '1')");
+  }
+
   const extraSeqs: Array<[string, string, number]> = [
     ['ADM', 'ADM-26-', 10],
     ['GRN', 'GRN-26-', 10],
@@ -1990,6 +2653,11 @@ async function ensureExtraPermissionsAndSeeds() {
     ['FRV', 'FRV-26-', 10],
     ['TRF', 'TRF-26-', 10],
     ['EMP', 'EMP-', 200],
+    ['PHM', 'PHM-26-', 100],
+    ['DSP', 'DSP-26-', 100],
+    ['PO', 'PO-26-', 100],
+    ['RET', 'RET-26-', 100],
+    ['RX', 'RX-26-', 100],
   ];
   for (const [seqKey, prefix, curVal] of extraSeqs) {
     const seqRow = await queryOne('SELECT seq_key FROM sequences WHERE seq_key = ?', [seqKey]);
@@ -2920,6 +3588,20 @@ async function ensureExtraPermissionsAndSeeds() {
       enforce2faForPrivilegedRoles: true,
       allowMultipleActiveSessions: true,
     })],
+    ['pharmacy_config_json', JSON.stringify({
+      taxRatePercent: 0,
+      maxDiscountPercent: 15,
+      allowWalkInOtcSales: true,
+      requirePrescriptionForRxOnly: true,
+      allowPartialDispensing: true,
+      allowManualPriceOverride: false,
+      allowReturnRestockOnlyIfGood: true,
+      expiryAlertDays: 30,
+      prescriptionValidityDays: 30,
+      defaultPaperSize: 'A4',
+      autoSendWalkInToCashier: true,
+      clinicTagline: 'Licensed Outpatient & Retail Dispensary',
+    })],
   ];
   for (const [k, v] of extendedSettings) {
     const exists = await queryOne('SELECT setting_key FROM system_settings WHERE setting_key = ?', [k]);
@@ -2927,6 +3609,114 @@ async function ensureExtraPermissionsAndSeeds() {
       await execute('INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [k, v]);
     }
   }
+
+  // Seed medicine categories, suppliers & enrich existing medicines catalog
+  const catCnt = await queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM medicine_categories');
+  if (Number(catCnt?.cnt || 0) === 0) {
+    const defaultCategories: Array<[string, string, string, number]> = [
+      ['CAT-ABX', 'Antibiotics', 'Anti-infective and antimicrobial therapies', 1],
+      ['CAT-ANALG', 'Analgesics & Antipyretics', 'Pain relief and fever reducers (OTC & Rx)', 0],
+      ['CAT-CARD', 'Cardiovascular', 'Antihypertensives, statins, and cardiac agents', 1],
+      ['CAT-ENDO', 'Endocrine & Diabetes', 'Oral hypoglycemics, insulin, and thyroid agents', 1],
+      ['CAT-RESP', 'Respiratory', 'Bronchodilators, inhalers, and cough preparations', 1],
+      ['CAT-GI', 'Gastrointestinal', 'Antacids, PPIs, and antiemetics', 0],
+      ['CAT-VIT', 'Vitamins & Supplements', 'Over-the-counter nutritional and mineral supplements', 0],
+    ];
+    for (const [code, name, desc, reqRx] of defaultCategories) {
+      await execute(
+        'INSERT INTO medicine_categories (code, name, description, requires_prescription_default, active) VALUES (?, ?, ?, ?, 1)',
+        [code, name, desc, reqRx]
+      );
+    }
+  }
+
+  const supCnt = await queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM suppliers');
+  if (Number(supCnt?.cnt || 0) === 0) {
+    const defaultSuppliers: Array<[string, string, string, string, string, string, string, string]> = [
+      ['SUP-001', 'MedSupply East Africa Ltd', 'Daniel Mekonnen', '+1-555-310-4400', 'orders@medsupply.local', 'Industrial Pharma Park, Block 4', 'Net 30', 'WHL-EA-9012'],
+      ['SUP-002', 'PharmaCare Global Distributors', 'Sarah Jenkins', '+1-555-310-7820', 'dispatch@pharmacare.local', '220 Logistics Way, Suite 12', 'Net 45', 'WHL-PG-4418'],
+      ['SUP-003', 'BioHealth Wholesale', 'Dr. Rajesh Nair', '+1-555-310-9155', 'supply@biohealth.local', '85 Medical Plaza North', 'COD / Net 15', 'WHL-BH-7730'],
+    ];
+    for (const [code, name, contact, phone, email, addr, terms, lic] of defaultSuppliers) {
+      await execute(
+        'INSERT INTO suppliers (code, name, contact_person, phone, email, address, payment_terms, license_number, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+        [code, name, contact, phone, email, addr, terms, lic]
+      );
+    }
+  }
+
+  const primarySup = await queryOne<{ id: number }>('SELECT id FROM suppliers ORDER BY id ASC LIMIT 1');
+  const medEnrichment: Record<string, {
+    medicineName: string;
+    brandName: string;
+    category: string;
+    barcode: string;
+    manufacturer: string;
+    unitOfMeasure: string;
+    purchasePrice: number;
+    maxStock: number;
+    storage: string;
+    classification: 'otc' | 'prescription_only' | 'controlled';
+    rxReq: number;
+  }> = {
+    'MED-AMOX': { medicineName: 'Amoxil 500mg', brandName: 'Amoxil', category: 'Antibiotics', barcode: '890100100101', manufacturer: 'GSK Pharma', unitOfMeasure: 'Capsule', purchasePrice: 6.88, maxStock: 600, storage: 'Shelf A-1', classification: 'prescription_only', rxReq: 1 },
+    'MED-PARA': { medicineName: 'Panadol 500mg', brandName: 'Panadol', category: 'Analgesics & Antipyretics', barcode: '890100100102', manufacturer: 'Haleon Health', unitOfMeasure: 'Tablet', purchasePrice: 2.10, maxStock: 1000, storage: 'OTC Counter B-2', classification: 'otc', rxReq: 0 },
+    'MED-METF': { medicineName: 'Glucophage 850mg', brandName: 'Glucophage', category: 'Endocrine & Diabetes', barcode: '890100100103', manufacturer: 'Merck Serono', unitOfMeasure: 'Tablet', purchasePrice: 8.80, maxStock: 500, storage: 'Shelf C-1', classification: 'prescription_only', rxReq: 1 },
+    'MED-LISI': { medicineName: 'Zestril 10mg', brandName: 'Zestril', category: 'Cardiovascular', barcode: '890100100104', manufacturer: 'AstraZeneca', unitOfMeasure: 'Tablet', purchasePrice: 10.45, maxStock: 400, storage: 'Shelf C-3', classification: 'prescription_only', rxReq: 1 },
+    'MED-AZIT': { medicineName: 'Zithromax 250mg', brandName: 'Zithromax', category: 'Antibiotics', barcode: '890100100105', manufacturer: 'Pfizer Labs', unitOfMeasure: 'Tablet', purchasePrice: 11.50, maxStock: 300, storage: 'Shelf A-4', classification: 'prescription_only', rxReq: 1 },
+    'MED-SALB': { medicineName: 'Ventolin HFA 100mcg', brandName: 'Ventolin', category: 'Respiratory', barcode: '890100100106', manufacturer: 'GSK Pharma', unitOfMeasure: 'Inhaler', purchasePrice: 15.40, maxStock: 150, storage: 'Shelf D-1', classification: 'prescription_only', rxReq: 1 },
+  };
+  for (const [mCode, meta] of Object.entries(medEnrichment)) {
+    const catRow = await queryOne<{ id: number }>('SELECT id FROM medicine_categories WHERE name = ?', [meta.category]);
+    await execute(
+      `UPDATE medicines SET
+        medicine_name = COALESCE(medicine_name, ?),
+        brand_name = COALESCE(brand_name, ?),
+        category_id = COALESCE(category_id, ?),
+        category = CASE WHEN category IS NULL OR category = 'General' THEN ? ELSE category END,
+        barcode = COALESCE(barcode, ?),
+        manufacturer = COALESCE(manufacturer, ?),
+        unit_of_measure = CASE WHEN unit_of_measure IS NULL OR unit_of_measure = 'Tablet' THEN ? ELSE unit_of_measure END,
+        purchase_price = CASE WHEN purchase_price = 0 THEN ? ELSE purchase_price END,
+        max_stock_level = CASE WHEN max_stock_level = 500 THEN ? ELSE max_stock_level END,
+        supplier_id = COALESCE(supplier_id, ?),
+        storage_location = CASE WHEN storage_location = 'Dispensary Shelf A' THEN ? ELSE storage_location END,
+        classification = ?,
+        prescription_required = ?
+       WHERE code = ?`,
+      [
+        meta.medicineName,
+        meta.brandName,
+        catRow?.id ?? null,
+        meta.category,
+        meta.barcode,
+        meta.manufacturer,
+        meta.unitOfMeasure,
+        meta.purchasePrice,
+        meta.maxStock,
+        primarySup?.id ?? null,
+        meta.storage,
+        meta.classification,
+        meta.rxReq,
+        mCode,
+      ]
+    );
+  }
+  await execute(
+    `UPDATE prescriptions SET
+      prescription_number = COALESCE(prescription_number, 'RX-26-' || substr('000000' || id, -6, 6)),
+      expiry_date = COALESCE(expiry_date, date(created_at, '+30 days'))
+     WHERE prescription_number IS NULL`
+  ).catch(async () => {
+    // MySQL-compatible fallback
+    const missingRx = await query<{ id: number }>('SELECT id FROM prescriptions WHERE prescription_number IS NULL');
+    for (const r of missingRx) {
+      await execute('UPDATE prescriptions SET prescription_number = ? WHERE id = ?', [
+        `RX-26-${String(r.id).padStart(6, '0')}`,
+        r.id,
+      ]);
+    }
+  });
 }
 
 async function seedInitialData() {

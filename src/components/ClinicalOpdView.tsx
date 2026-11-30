@@ -1,36 +1,61 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, AlertTriangle, BedDouble, Check, CheckCircle2, Edit3, Eye, FileText, FlaskConical, Lock, Pill, Plus, Printer, Scan, Syringe, Trash2, Unlock, X } from 'lucide-react';
-import { ApiError, apiFetch } from '../lib/api';
+import {
+  Activity,
+  AlertTriangle,
+  BedDouble,
+  Check,
+  CheckCircle2,
+  ClipboardList,
+  Edit3,
+  Eye,
+  FileText,
+  FlaskConical,
+  Lock,
+  Pill,
+  Plus,
+  Printer,
+  Scan,
+  Send,
+  Stethoscope,
+  Syringe,
+  Unlock,
+  X,
+} from 'lucide-react';
+import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type {
+  ClinicalDiagnosis,
+  ClinicalNoteAddendum,
+  ClinicalReferral,
+  DoctorAssignedAdmission,
   ImagingAttachment,
   ImagingCatalogItem,
+  IpdStatement,
   LabOrder,
   LabPanelResultItem,
   NursingProcedure,
+  PatientClinicalSnapshot,
   Prescription,
   ServiceItem,
+  UrgencyLevel,
   UserContext,
   Visit,
   VitalsRecord,
   Ward,
 } from '../types';
 import { PrintDocumentModal, type PrintDocRequest } from './PrintDocumentModal';
+import {
+  RxActionModal,
+  RxInlineActions,
+  StructuredRxBuilder,
+  type RxMedicineOption,
+} from './clinical/StructuredRxBuilder';
 
 interface LabTestCatalog {
   id: number;
   code: string;
   name: string;
   price: number;
-}
-
-interface MedicineCatalog {
-  id: number;
-  code: string;
-  generic_name: string;
-  strength: string;
-  stock_qty: number;
-  unit_price: number;
 }
 
 interface ClinicalReportRow {
@@ -43,12 +68,40 @@ interface ClinicalReportRow {
   diagnosis_text: string;
   treatment_plan: string | null;
   status: string;
+  note_status?: string;
   workflow_stage: string | null;
   triage_priority: string;
   doctor_name: string;
   lab_count: number;
   imaging_count: number;
   rx_count: number;
+}
+
+interface ClinicalReportsPayload {
+  summary?: {
+    total_opd_visits?: number;
+    signed_opd_notes?: number;
+    total_admissions?: number;
+    total_ward_rounds?: number;
+    total_prescriptions?: number;
+  };
+  rxBreakdown?: Array<{ prescription_type: string; status: string; count: number }>;
+  inpatientRows?: Array<{
+    id: number;
+    admission_number: string;
+    admitted_date: string;
+    mrn: string;
+    patient_name: string;
+    ward_name: string;
+    room_number: string | null;
+    bed_number: string | null;
+    acuity_level: string | null;
+    admission_diagnosis: string;
+    status: string;
+    attending_doctor_name: string;
+    round_count: number;
+  }>;
+  rows: ClinicalReportRow[];
 }
 
 interface ClinicalOpdViewProps {
@@ -65,7 +118,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
   const [selectedVisitId, setSelectedVisitId] = useState<number | null>(null);
   const [doctorLabOrders, setDoctorLabOrders] = useState<LabOrder[]>([]);
   const [doctorPrescriptions, setDoctorPrescriptions] = useState<Prescription[]>([]);
-  const [clinicalReports, setClinicalReports] = useState<ClinicalReportRow[]>([]);
+  const [clinicalReportsData, setClinicalReportsData] = useState<ClinicalReportsPayload>({ rows: [] });
   const [reportFrom, setReportFrom] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() - 30);
@@ -73,12 +126,34 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
   });
   const [reportTo, setReportTo] = useState(() => new Date().toISOString().slice(0, 10));
   const [worklistLoading, setWorklistLoading] = useState(false);
+
+  // Queue mode: OPD visits vs Inpatient Bed-Assigned Roster
+  const [rosterMode, setRosterMode] = useState<'opd' | 'ipd_roster'>('opd');
+  const [ipdRoster, setIpdRoster] = useState<DoctorAssignedAdmission[]>([]);
+  const [ipdRosterSearch, setIpdRosterSearch] = useState('');
+  const [ipdRosterWard, setIpdRosterWard] = useState('');
+  const [ipdRosterAcuity, setIpdRosterAcuity] = useState('all');
+  const [selectedAdmId, setSelectedAdmId] = useState<number | null>(null);
+  const [selectedAdmDetail, setSelectedAdmDetail] = useState<IpdStatement | null>(null);
+  const [ipdRoundForm, setIpdRoundForm] = useState({
+    round_type: 'daily',
+    condition_status: 'stable',
+    subjective: '',
+    objective: '',
+    assessment: '',
+    plan: '',
+    clinical_goals: '',
+    discharge_readiness: 'not_ready',
+    note_status: 'draft' as 'draft' | 'signed',
+  });
+
   const [visitDetail, setVisitDetail] = useState<{
     visit: Visit;
     vitals: VitalsRecord[];
     labOrders: Array<{
       id: number;
       test_name: string;
+      urgency?: string;
       status: string;
       result_value: string | null;
       previous_result_value: string | null;
@@ -91,32 +166,25 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
       id: number;
       exam_name: string;
       modality: string;
+      urgency?: string;
       status: string;
       impression: string | null;
       invoice_status: string | null;
       attachment_count?: number;
     }>;
-    prescriptions: Array<{
-      id: number;
-      status: string;
-      invoice_status: string | null;
-      items: Array<{
-        generic_name: string;
-        strength: string;
-        dosage: string;
-        frequency: string;
-        duration_days?: number;
-        quantity: number;
-        dispensed_qty?: number;
-      }>;
-    }>;
+    prescriptions: Prescription[];
     nursingProcedures?: NursingProcedure[];
+    diagnoses?: ClinicalDiagnosis[];
+    addenda?: ClinicalNoteAddendum[];
+    referrals?: ClinicalReferral[];
   } | null>(null);
+  const [snapshot, setSnapshot] = useState<PatientClinicalSnapshot | null>(null);
+  const [showSnapshot, setShowSnapshot] = useState(true);
   const [printRequest, setPrintRequest] = useState<PrintDocRequest | null>(null);
 
   const [labCatalog, setLabCatalog] = useState<LabTestCatalog[]>([]);
   const [imagingCatalog, setImagingCatalog] = useState<ImagingCatalogItem[]>([]);
-  const [medCatalog, setMedCatalog] = useState<MedicineCatalog[]>([]);
+  const [medCatalog, setMedCatalog] = useState<RxMedicineOption[]>([]);
   const [nursingCatalog, setNursingCatalog] = useState<ServiceItem[]>([]);
   const [wards, setWards] = useState<Ward[]>([]);
 
@@ -139,13 +207,29 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
     exam_notes: '',
     diagnosis_code: '',
     diagnosis_text: '',
+    clinical_goals: '',
+    chronic_conditions: '',
     treatment_plan: '',
     follow_up_date: '',
   });
+  const [diagnosesRows, setDiagnosesRows] = useState<
+    Array<{ icd_code: string; description: string; diagnosis_type: 'primary' | 'secondary' }>
+  >([{ icd_code: '', description: '', diagnosis_type: 'primary' }]);
+  const [addendumForm, setAddendumForm] = useState({ addendum_text: '', reason: '' });
 
   const [selectedLabId, setSelectedLabId] = useState('');
+  const [labUrgency, setLabUrgency] = useState<UrgencyLevel>('routine');
   const [selectedImagingId, setSelectedImagingId] = useState('');
+  const [imagingUrgency, setImagingUrgency] = useState<UrgencyLevel>('routine');
   const [imagingQuestion, setImagingQuestion] = useState('');
+  const [referralForm, setReferralForm] = useState({
+    referral_type: 'specialist',
+    target_specialty: '',
+    urgency: 'routine' as UrgencyLevel,
+    reason: '',
+    clinical_summary: '',
+  });
+
   const [selectedNurseCode, setSelectedNurseCode] = useState('');
   const [nurseQty, setNurseQty] = useState('1');
   const [nurseNotes, setNurseNotes] = useState('');
@@ -158,28 +242,8 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
   const [vitalsBypassGate, setVitalsBypassGate] = useState(false);
   const [vitalsBypassReason, setVitalsBypassReason] = useState('');
 
-  const [rxItems, setRxItems] = useState<
-    Array<{
-      medicine_id: string;
-      dosage: string;
-      frequency: string;
-      duration_days: string;
-      quantity: string;
-      instructions: string;
-    }>
-  >([
-    {
-      medicine_id: '',
-      dosage: '1 tablet',
-      frequency: 'Twice daily',
-      duration_days: '5',
-      quantity: '10',
-      instructions: '',
-    },
-  ]);
-  const [rxNotes, setRxNotes] = useState('');
-  const [rxAllergyOverride, setRxAllergyOverride] = useState('');
-  const [rxOverrideRequired, setRxOverrideRequired] = useState(false);
+  const [editingRx, setEditingRx] = useState<Prescription | null>(null);
+  const [rxActionTarget, setRxActionTarget] = useState<{ rx: Prescription; action: 'cancel' | 'discontinue' } | null>(null);
   const [reopenReason, setReopenReason] = useState('');
   const [showAdmitModal, setShowAdmitModal] = useState(false);
   const [admitWardId, setAdmitWardId] = useState('');
@@ -219,6 +283,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
   const canCompleteNursing = user.permissions.includes('nursing.procedure.perform');
   const canPrescribe = user.permissions.includes('prescription.create');
   const canAdmit = user.permissions.includes('ipd.admission.create');
+  const canReadIpdRoster = user.permissions.includes('ipd.admission.read');
   const canReadLabOrders = user.permissions.includes('lab.order.read') || canOrderLab;
   const canReadImagingOrders = user.permissions.includes('imaging.order.read') || canOrderImaging;
   const canReadRx = user.permissions.includes('pharmacy.prescription.read') || canPrescribe;
@@ -242,6 +307,37 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
       onNotify((err as Error).message, 'error');
     }
   }, [onNotify, selectedVisitId]);
+
+  const loadIpdRoster = useCallback(async () => {
+    if (!canReadIpdRoster) return;
+    try {
+      const qs = new URLSearchParams();
+      if (ipdRosterWard) qs.set('ward_id', ipdRosterWard);
+      if (ipdRosterAcuity !== 'all') qs.set('acuity', ipdRosterAcuity);
+      if (ipdRosterSearch.trim()) qs.set('q', ipdRosterSearch.trim());
+      const res = await apiFetch<{ roster: DoctorAssignedAdmission[] }>(`/api/ipd/doctor-roster?${qs.toString()}`);
+      setIpdRoster(res.roster || []);
+      if (!selectedAdmId && res.roster[0]) {
+        setSelectedAdmId(res.roster[0].id);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, [canReadIpdRoster, ipdRosterWard, ipdRosterAcuity, ipdRosterSearch, selectedAdmId]);
+
+  const loadAdmDetail = useCallback(async (admId: number) => {
+    try {
+      const res = await apiFetch<IpdStatement>(`/api/ipd/admissions/${admId}/statement`);
+      setSelectedAdmDetail(res);
+      if (res.admission?.patient_id) {
+        apiFetch<PatientClinicalSnapshot>(`/api/patients/${res.admission.patient_id}/clinical-snapshot`)
+          .then(setSnapshot)
+          .catch(() => {});
+      }
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }, [onNotify]);
 
   const loadSectionData = useCallback(async () => {
     if (section === 'lab_requests' && canReadLabOrders) {
@@ -267,10 +363,10 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
     } else if (section === 'reports') {
       setWorklistLoading(true);
       try {
-        const res = await apiFetch<{ rows: ClinicalReportRow[] }>(
+        const res = await apiFetch<ClinicalReportsPayload>(
           `/api/reports/my-clinical-reports?from=${encodeURIComponent(reportFrom)}&to=${encodeURIComponent(reportTo)}`
         );
-        setClinicalReports(res.rows || []);
+        setClinicalReportsData(res);
       } catch (err) {
         onNotify((err as Error).message, 'error');
       } finally {
@@ -289,9 +385,33 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
         exam_notes: res.visit.exam_notes || '',
         diagnosis_code: res.visit.diagnosis_code || '',
         diagnosis_text: res.visit.diagnosis_text || '',
+        clinical_goals: res.visit.clinical_goals || '',
+        chronic_conditions: res.visit.chronic_conditions || '',
         treatment_plan: res.visit.treatment_plan || '',
         follow_up_date: res.visit.follow_up_date || '',
       });
+      if (res.diagnoses && res.diagnoses.length > 0) {
+        setDiagnosesRows(
+          res.diagnoses.map((d) => ({
+            icd_code: d.icd_code || '',
+            description: d.description || '',
+            diagnosis_type: d.diagnosis_type === 'secondary' ? 'secondary' : 'primary',
+          }))
+        );
+      } else {
+        setDiagnosesRows([
+          {
+            icd_code: res.visit.diagnosis_code || '',
+            description: res.visit.diagnosis_text || '',
+            diagnosis_type: 'primary',
+          },
+        ]);
+      }
+      if (res.visit.patient_id) {
+        apiFetch<PatientClinicalSnapshot>(`/api/patients/${res.visit.patient_id}/clinical-snapshot`)
+          .then(setSnapshot)
+          .catch(() => {});
+      }
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -299,10 +419,11 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
 
   useEffect(() => {
     loadVisits();
+    loadIpdRoster();
     Promise.all([
       apiFetch<{ labTests: LabTestCatalog[] }>('/api/catalog/lab-tests'),
       apiFetch<{ imagingCatalog: ImagingCatalogItem[] }>('/api/catalog/imaging'),
-      apiFetch<{ medicines: MedicineCatalog[] }>('/api/catalog/medicines'),
+      apiFetch<{ medicines: RxMedicineOption[] }>('/api/catalog/medicines'),
       apiFetch<{ services: ServiceItem[] }>('/api/catalog/services'),
     ])
       .then(([labs, imgs, meds, svcs]) => {
@@ -315,16 +436,11 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
         setNursingCatalog(nurList);
         if (labs.labTests[0]) setSelectedLabId(String(labs.labTests[0].id));
         if (imgs.imagingCatalog[0]) setSelectedImagingId(String(imgs.imagingCatalog[0].id));
-        if (meds.medicines[0]) {
-          setRxItems((prev) =>
-            prev.map((row, idx) => (idx === 0 && !row.medicine_id ? { ...row, medicine_id: String(meds.medicines[0].id) } : row))
-          );
-        }
         if (nurList[0]) setSelectedNurseCode(nurList[0].code);
       })
       .catch(() => {});
 
-    if (canAdmit && user.permissions.includes('ipd.admission.read')) {
+    if (canReadIpdRoster) {
       apiFetch<{ wards: Ward[] }>('/api/ipd/overview')
         .then((res) => {
           setWards(res.wards);
@@ -332,27 +448,43 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
         })
         .catch(() => {});
     }
-  }, [loadVisits, canAdmit, user.permissions]);
+  }, [loadVisits, loadIpdRoster, canReadIpdRoster]);
 
   useEffect(() => {
     loadSectionData();
   }, [loadSectionData]);
 
   useEffect(() => {
-    if (selectedVisitId) {
+    if (rosterMode === 'ipd_roster') {
+      loadIpdRoster();
+    }
+  }, [rosterMode, loadIpdRoster]);
+
+  useEffect(() => {
+    if (rosterMode === 'ipd_roster' && selectedAdmId) {
+      loadAdmDetail(selectedAdmId);
+    }
+  }, [rosterMode, selectedAdmId, loadAdmDetail]);
+
+  useEffect(() => {
+    if (selectedVisitId && rosterMode === 'opd') {
       setVitalsBypassGate(false);
       setVitalsBypassReason('');
-      setRxAllergyOverride('');
-      setRxOverrideRequired(false);
+      setEditingRx(null);
       loadVisitDetail(selectedVisitId);
     }
-  }, [selectedVisitId, loadVisitDetail]);
+  }, [selectedVisitId, rosterMode, loadVisitDetail]);
 
   useRealtimeSync(
     ['visit:updated', 'vitals:recorded', 'lab:updated', 'imaging:updated', 'pharmacy:updated', 'payment:confirmed'],
     () => {
       loadVisits();
-      if (selectedVisitId) loadVisitDetail(selectedVisitId);
+      if (rosterMode === 'ipd_roster') {
+        loadIpdRoster();
+        if (selectedAdmId) loadAdmDetail(selectedAdmId);
+      } else if (selectedVisitId) {
+        loadVisitDetail(selectedVisitId);
+      }
       loadSectionData();
     }
   );
@@ -454,17 +586,51 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
     }
   }
 
-  async function handleSaveConsult(e: React.FormEvent) {
+  async function handleSaveConsult(actionMode: 'draft' | 'sign') {
+    if (!selectedVisitId) return;
+    const validDiags = diagnosesRows
+      .filter((d) => d.description.trim() || d.icd_code.trim())
+      .map((d) => ({
+        icd_code: d.icd_code.trim() || undefined,
+        description: d.description.trim() || d.icd_code.trim(),
+        diagnosis_type: d.diagnosis_type,
+      }));
+    try {
+      const res = await apiFetch<{ noteStatus: string; followUpAppointmentId?: number | null }>(
+        `/api/visits/${selectedVisitId}/consultation`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...consultForm,
+            action: actionMode,
+            diagnoses: validDiags.length > 0 ? validDiags : undefined,
+          }),
+        }
+      );
+      onNotify(
+        actionMode === 'sign'
+          ? `Consultation note signed & locked${res.followUpAppointmentId ? ' · Follow-up appointment scheduled' : ''}`
+          : `Consultation draft saved${res.followUpAppointmentId ? ' · Follow-up appointment scheduled' : ''}`,
+        'success'
+      );
+      loadVisitDetail(selectedVisitId);
+      loadVisits();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleAddVisitAddendum(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedVisitId) return;
     try {
-      await apiFetch(`/api/visits/${selectedVisitId}/consultation`, {
-        method: 'PATCH',
-        body: JSON.stringify(consultForm),
+      await apiFetch(`/api/visits/${selectedVisitId}/addenda`, {
+        method: 'POST',
+        body: JSON.stringify(addendumForm),
       });
-      onNotify('Consultation notes saved', 'success');
+      onNotify('Post-sign clinical addendum appended & audited', 'success');
+      setAddendumForm({ addendum_text: '', reason: '' });
       loadVisitDetail(selectedVisitId);
-      loadVisits();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -475,9 +641,9 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
     try {
       const res = await apiFetch<{ invoiceNumber: string }>(`/api/visits/${selectedVisitId}/orders/lab`, {
         method: 'POST',
-        body: JSON.stringify({ test_id: Number(selectedLabId) }),
+        body: JSON.stringify({ test_id: Number(selectedLabId), urgency: labUrgency }),
       });
-      onNotify(`Lab test ordered · Invoice ${res.invoiceNumber} created`, 'success');
+      onNotify(`Lab test (${labUrgency}) ordered · Invoice ${res.invoiceNumber} created`, 'success');
       loadVisitDetail(selectedVisitId);
       loadSectionData();
     } catch (err) {
@@ -493,11 +659,75 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
         body: JSON.stringify({
           catalog_id: Number(selectedImagingId),
           clinical_question: imagingQuestion || undefined,
+          urgency: imagingUrgency,
         }),
       });
-      onNotify(`Imaging ordered · Invoice ${res.invoiceNumber} created`, 'success');
+      onNotify(`Imaging (${imagingUrgency}) ordered · Invoice ${res.invoiceNumber} created`, 'success');
       setImagingQuestion('');
       loadVisitDetail(selectedVisitId);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleCreateReferral(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedVisitId) return;
+    try {
+      await apiFetch(`/api/visits/${selectedVisitId}/referrals`, {
+        method: 'POST',
+        body: JSON.stringify(referralForm),
+      });
+      onNotify('Specialist / procedure referral created', 'success');
+      setReferralForm({
+        referral_type: 'specialist',
+        target_specialty: '',
+        urgency: 'routine',
+        reason: '',
+        clinical_summary: '',
+      });
+      loadVisitDetail(selectedVisitId);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleUpdateReferralStatus(refId: number, status: string) {
+    if (!selectedVisitId) return;
+    try {
+      await apiFetch(`/api/referrals/${refId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      onNotify(`Referral updated to ${status}`, 'success');
+      loadVisitDetail(selectedVisitId);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleSaveIpdQuickRound(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedAdmId) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${selectedAdmId}/rounds`, {
+        method: 'POST',
+        body: JSON.stringify(ipdRoundForm),
+      });
+      onNotify(`Ward round (${ipdRoundForm.note_status}) saved`, 'success');
+      setIpdRoundForm({
+        round_type: 'daily',
+        condition_status: 'stable',
+        subjective: '',
+        objective: '',
+        assessment: '',
+        plan: '',
+        clinical_goals: '',
+        discharge_readiness: 'not_ready',
+        note_status: 'draft',
+      });
+      loadAdmDetail(selectedAdmId);
+      loadIpdRoster();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -581,62 +811,8 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
       onNotify(`Inpatient admission ${res.admissionNumber} ordered`, 'success');
       setShowAdmitModal(false);
       setAdmitDx('');
+      loadIpdRoster();
     } catch (err) {
-      onNotify((err as Error).message, 'error');
-    }
-  }
-
-  async function handleOrderRx(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedVisitId) return;
-    const validItems = rxItems.filter((it) => it.medicine_id && Number(it.quantity) > 0);
-    if (validItems.length === 0) {
-      onNotify('Add at least one medication item with positive quantity.', 'error');
-      return;
-    }
-    try {
-      const res = await apiFetch<{ id: number; status: string }>(
-        `/api/visits/${selectedVisitId}/orders/prescription`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            notes: rxNotes.trim() || undefined,
-            overrideAllergyReason: rxAllergyOverride.trim() || undefined,
-            items: validItems.map((it) => ({
-              medicine_id: Number(it.medicine_id),
-              dosage: it.dosage,
-              frequency: it.frequency,
-              duration_days: Number(it.duration_days || 5),
-              quantity: Number(it.quantity),
-              instructions: it.instructions.trim() || undefined,
-            })),
-          }),
-        }
-      );
-      onNotify(
-        `e-Prescription Rx #${res.id} (${validItems.length} item${validItems.length > 1 ? 's' : ''}) sent to Pharmacy for stock check`,
-        'success'
-      );
-      setRxNotes('');
-      setRxAllergyOverride('');
-      setRxOverrideRequired(false);
-      setRxItems([
-        {
-          medicine_id: medCatalog[0] ? String(medCatalog[0].id) : '',
-          dosage: '1 tablet',
-          frequency: 'Twice daily',
-          duration_days: '5',
-          quantity: '10',
-          instructions: '',
-        },
-      ]);
-      loadVisitDetail(selectedVisitId);
-      loadVisits();
-      loadSectionData();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && Array.isArray(err.data?.allergyConflicts)) {
-        setRxOverrideRequired(true);
-      }
       onNotify((err as Error).message, 'error');
     }
   }
@@ -671,6 +847,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
 
   const v = visitDetail?.visit;
   const isClosed = v?.status === 'closed';
+  const isNoteSigned = v?.note_status === 'signed';
 
   function formatWorkflowStage(item: Visit): { label: string; cls: string } {
     const st = item.workflow_stage;
@@ -712,28 +889,15 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
     return true;
   });
 
-  const patientAllergyTokens = (v?.allergies || '')
-    .toLowerCase()
-    .split(/[,;/\s]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 3 && s !== 'none' && s !== 'known' && s !== 'restricted');
-
-  const rxAllergyWarnings = rxItems
-    .map((it) => medCatalog.find((m) => String(m.id) === it.medicine_id))
-    .filter((med): med is MedicineCatalog => {
-      if (!med || patientAllergyTokens.length === 0) return false;
-      const g = med.generic_name.toLowerCase();
-      return (
-        patientAllergyTokens.some((tok) => g.includes(tok) || tok.includes(g)) ||
-        (patientAllergyTokens.some((t) => t.includes('penicillin')) && (g.includes('amoxicillin') || g.includes('ampicillin'))) ||
-        (patientAllergyTokens.some((t) => t.includes('sulfa')) && g.includes('sulfamethoxazole'))
-      );
-    });
-
   if (section === 'reports') {
+    const clinicalReports = clinicalReportsData.rows || [];
+    const summary = clinicalReportsData.summary;
+    const rxBreakdown = clinicalReportsData.rxBreakdown || [];
+    const inpatientRows = clinicalReportsData.inpatientRows || [];
     const completedCount = clinicalReports.filter((r) => r.status === 'closed').length;
     const totalLabs = clinicalReports.reduce((acc, r) => acc + Number(r.lab_count || 0), 0);
-    const totalRx = clinicalReports.reduce((acc, r) => acc + Number(r.rx_count || 0), 0);
+    const totalRx = summary?.total_prescriptions ?? clinicalReports.reduce((acc, r) => acc + Number(r.rx_count || 0), 0);
+
     return (
       <div className="space-y-5">
         <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
@@ -743,7 +907,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               <span>My Clinical Reports</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Consultation summary, diagnosis records, and diagnostic/prescription volume strictly scoped to your assigned visits.
+              OPD consultations, signed notes, inpatient rounds, and structured e-prescription metrics scoped to your practice.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -764,33 +928,62 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
             <button
               type="button"
               onClick={() => loadSectionData()}
-              className="px-3 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
+              className="px-3 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
             >
               Refresh
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="bg-white border border-slate-200 rounded-lg p-4">
-            <div className="text-xs text-slate-500">Assigned Consultations</div>
-            <div className="text-xl font-display font-semibold text-slate-900 mt-1 tabular-nums">{clinicalReports.length}</div>
+            <div className="text-xs text-slate-500">OPD Consultations</div>
+            <div className="text-xl font-display font-semibold text-slate-900 mt-1 tabular-nums">
+              {summary?.total_opd_visits ?? clinicalReports.length}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">{completedCount} closed</div>
           </div>
           <div className="bg-white border border-slate-200 rounded-lg p-4">
-            <div className="text-xs text-slate-500">Completed / Closed</div>
-            <div className="text-xl font-display font-semibold text-emerald-700 mt-1 tabular-nums">{completedCount}</div>
+            <div className="text-xs text-slate-500">Signed OPD Notes</div>
+            <div className="text-xl font-display font-semibold text-emerald-700 mt-1 tabular-nums">
+              {summary?.signed_opd_notes ?? clinicalReports.filter((r) => r.note_status === 'signed').length}
+            </div>
           </div>
           <div className="bg-white border border-slate-200 rounded-lg p-4">
-            <div className="text-xs text-slate-500">Lab Orders Issued</div>
-            <div className="text-xl font-display font-semibold text-slate-900 mt-1 tabular-nums">{totalLabs}</div>
+            <div className="text-xs text-slate-500">Inpatient Admissions</div>
+            <div className="text-xl font-display font-semibold text-slate-900 mt-1 tabular-nums">
+              {summary?.total_admissions ?? inpatientRows.length}
+            </div>
           </div>
           <div className="bg-white border border-slate-200 rounded-lg p-4">
-            <div className="text-xs text-slate-500">e-Prescriptions Issued</div>
-            <div className="text-xl font-display font-semibold text-teal-800 mt-1 tabular-nums">{totalRx}</div>
+            <div className="text-xs text-slate-500">Ward Rounds</div>
+            <div className="text-xl font-display font-semibold text-slate-900 mt-1 tabular-nums">
+              {summary?.total_ward_rounds ?? 0}
+            </div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500">e-Prescriptions / Labs</div>
+            <div className="text-xl font-display font-semibold text-teal-800 mt-1 tabular-nums">
+              {totalRx} <span className="text-xs font-normal text-slate-400">/ {totalLabs} labs</span>
+            </div>
           </div>
         </div>
 
+        {rxBreakdown.length > 0 && (
+          <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-slate-800">Prescription Breakdown:</span>
+            {rxBreakdown.map((b, i) => (
+              <span key={i} className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded font-mono text-slate-700 tabular-nums">
+                {b.prescription_type} · {b.status.replace(/_/g, ' ')}: <strong>{b.count}</strong>
+              </span>
+            ))}
+          </div>
+        )}
+
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 text-xs font-semibold text-slate-900">
+            Outpatient Consultations
+          </div>
           {worklistLoading ? (
             <div className="p-8 text-center text-sm text-slate-500">Loading clinical reports...</div>
           ) : clinicalReports.length === 0 ? (
@@ -804,7 +997,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                     <th className="py-2.5 px-4">Patient</th>
                     <th className="py-2.5 px-4">Diagnosis (ICD-10)</th>
                     <th className="py-2.5 px-4 text-right">Lab / Img / Rx</th>
-                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4">Note / Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -820,7 +1013,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                       </td>
                       <td className="py-3 px-4 max-w-sm">
                         <div className="font-medium text-slate-900">
-                          <span className="font-mono text-teal-800 mr-1.5">[{row.diagnosis_code}]</span>
+                          <span className="font-mono text-teal-800 mr-1.5">[{row.diagnosis_code || '—'}]</span>
                           {row.diagnosis_text}
                         </div>
                         {row.treatment_plan && <div className="text-slate-500 truncate mt-0.5">{row.treatment_plan}</div>}
@@ -829,6 +1022,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                         {row.lab_count} / {row.imaging_count} / {row.rx_count}
                       </td>
                       <td className="py-3 px-4 capitalize font-medium text-slate-800">
+                        {row.note_status === 'signed' ? 'Signed · ' : ''}
                         {row.status.replace('_', ' ')}
                       </td>
                     </tr>
@@ -838,6 +1032,48 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
             </div>
           )}
         </div>
+
+        {inpatientRows.length > 0 && (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 text-xs font-semibold text-slate-900">
+              Inpatient Admissions &amp; Ward Rounds
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500">
+                    <th className="py-2.5 px-4">Admission &amp; Date</th>
+                    <th className="py-2.5 px-4">Patient</th>
+                    <th className="py-2.5 px-4">Ward / Bed</th>
+                    <th className="py-2.5 px-4">Diagnosis</th>
+                    <th className="py-2.5 px-4 text-right">Rounds</th>
+                    <th className="py-2.5 px-4">State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {inpatientRows.map((row) => (
+                    <tr key={row.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-mono">
+                        <div className="font-semibold text-slate-900">{row.admission_number}</div>
+                        <div className="text-slate-500">{row.admitted_date}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-slate-900">{row.patient_name}</div>
+                        <div className="font-mono text-slate-500">{row.mrn}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-700">
+                        {row.ward_name} · {row.room_number ? `${row.room_number} ` : ''}{row.bed_number || 'Unassigned'}
+                      </td>
+                      <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{row.admission_diagnosis}</td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">{row.round_count}</td>
+                      <td className="py-3 px-4 capitalize text-slate-800">{row.status.replace('_', ' ')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
         <PrintDocumentModal request={printRequest} onClose={() => setPrintRequest(null)} />
       </div>
     );
@@ -864,7 +1100,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               <select
                 value={selectedVisitId || ''}
                 onChange={(e) => setSelectedVisitId(Number(e.target.value))}
-                className="md:col-span-5 px-2.5 py-2 border border-slate-300 rounded bg-white"
+                className="md:col-span-4 px-2.5 py-2 border border-slate-300 rounded bg-white"
               >
                 {openVisits.map((vi) => (
                   <option key={vi.id} value={vi.id}>
@@ -875,7 +1111,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               <select
                 value={selectedLabId}
                 onChange={(e) => setSelectedLabId(e.target.value)}
-                className="md:col-span-5 px-2.5 py-2 border border-slate-300 rounded bg-white"
+                className="md:col-span-4 px-2.5 py-2 border border-slate-300 rounded bg-white"
               >
                 {labCatalog.map((t) => (
                   <option key={t.id} value={t.id}>
@@ -883,10 +1119,19 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                   </option>
                 ))}
               </select>
+              <select
+                value={labUrgency}
+                onChange={(e) => setLabUrgency(e.target.value as UrgencyLevel)}
+                className="md:col-span-2 px-2.5 py-2 border border-slate-300 rounded bg-white font-mono"
+              >
+                <option value="routine">Routine</option>
+                <option value="urgent">Urgent</option>
+                <option value="STAT">STAT</option>
+              </select>
               <button
                 type="button"
                 onClick={handleOrderLab}
-                className="md:col-span-2 px-3.5 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
+                className="md:col-span-2 px-3.5 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
               >
                 Order Lab Test
               </button>
@@ -916,7 +1161,12 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                   {doctorLabOrders.map((lo) => (
                     <tr key={lo.id} className="hover:bg-slate-50/70">
                       <td className="py-3 px-4 font-mono">
-                        <div className="font-semibold text-slate-900">#{lo.id} · {lo.test_code}</div>
+                        <div className="font-semibold text-slate-900">
+                          #{lo.id} · {lo.test_code}
+                          {lo.urgency && lo.urgency !== 'routine' && (
+                            <span className="ml-1.5 text-red-700 uppercase font-semibold">{lo.urgency}</span>
+                          )}
+                        </div>
                         <div className="text-slate-500">{lo.created_at}</div>
                       </td>
                       <td className="py-3 px-4">
@@ -969,6 +1219,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
 
   if (section === 'prescriptions') {
     const openVisits = visits.filter((vi) => vi.status !== 'closed');
+    const selectedOpenVisit = openVisits.find((vi) => vi.id === selectedVisitId) || openVisits[0] || null;
     return (
       <div className="space-y-5">
         {canPrescribe && (
@@ -977,41 +1228,23 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               <div>
                 <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
                   <Pill className="w-4 h-4 text-teal-700" />
-                  <span>New e-Prescription</span>
+                  <span>Structured Outpatient &amp; Discharge e-Prescribing</span>
                 </h2>
-                <p className="text-xs text-slate-500">Issue multi-item prescriptions for your assigned OPD patients.</p>
+                <p className="text-xs text-slate-500">
+                  Issue pharmacy-ready prescriptions with allergy/duplicate safety checks and live dispensary stock visibility.
+                </p>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setRxItems((prev) => [
-                    ...prev,
-                    {
-                      medicine_id: medCatalog[0] ? String(medCatalog[0].id) : '',
-                      dosage: '1 tablet',
-                      frequency: 'Twice daily',
-                      duration_days: '5',
-                      quantity: '10',
-                      instructions: '',
-                    },
-                  ])
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Medicine Row</span>
-              </button>
             </div>
             {openVisits.length === 0 ? (
               <div className="text-xs text-slate-500">No open assigned visits available for prescribing.</div>
             ) : (
-              <form onSubmit={handleOrderRx} className="space-y-2.5">
+              <div className="space-y-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Patient Visit *</label>
                   <select
-                    value={selectedVisitId || ''}
+                    value={selectedOpenVisit?.id || ''}
                     onChange={(e) => setSelectedVisitId(Number(e.target.value))}
-                    className="w-full max-w-lg px-2.5 py-2 text-xs border border-slate-300 rounded bg-white"
+                    className="w-full max-w-xl px-2.5 py-2 text-xs border border-slate-300 rounded bg-white"
                   >
                     {openVisits.map((vi) => (
                       <option key={vi.id} value={vi.id}>
@@ -1020,105 +1253,20 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                     ))}
                   </select>
                 </div>
-                {rxItems.map((row, idx) => (
-                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 bg-slate-50 border border-slate-200 rounded">
-                    <select
-                      value={row.medicine_id}
-                      onChange={(e) => {
-                        const next = [...rxItems];
-                        next[idx] = { ...row, medicine_id: e.target.value };
-                        setRxItems(next);
-                      }}
-                      className="sm:col-span-4 px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                    >
-                      {medCatalog.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.generic_name} {m.strength} (${Number(m.unit_price).toFixed(2)} · Stock: {m.stock_qty})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      value={row.dosage}
-                      onChange={(e) => {
-                        const next = [...rxItems];
-                        next[idx] = { ...row, dosage: e.target.value };
-                        setRxItems(next);
-                      }}
-                      placeholder="Dosage"
-                      className="sm:col-span-2 px-2 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                    />
-                    <input
-                      value={row.frequency}
-                      onChange={(e) => {
-                        const next = [...rxItems];
-                        next[idx] = { ...row, frequency: e.target.value };
-                        setRxItems(next);
-                      }}
-                      placeholder="Frequency"
-                      className="sm:col-span-2 px-2 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      value={row.duration_days}
-                      onChange={(e) => {
-                        const next = [...rxItems];
-                        next[idx] = { ...row, duration_days: e.target.value };
-                        setRxItems(next);
-                      }}
-                      placeholder="Days"
-                      className="sm:col-span-1 px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      value={row.quantity}
-                      onChange={(e) => {
-                        const next = [...rxItems];
-                        next[idx] = { ...row, quantity: e.target.value };
-                        setRxItems(next);
-                      }}
-                      placeholder="Qty"
-                      className="sm:col-span-2 px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
-                    />
-                    <div className="sm:col-span-1 flex justify-end">
-                      {rxItems.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => setRxItems((prev) => prev.filter((_, i) => i !== idx))}
-                          className="p-1.5 text-red-600 hover:bg-red-50 rounded"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-                {(rxAllergyWarnings.length > 0 || rxOverrideRequired) && (
-                  <input
-                    required
-                    minLength={5}
-                    value={rxAllergyOverride}
-                    onChange={(e) => setRxAllergyOverride(e.target.value)}
-                    placeholder="Allergy conflict detected — enter mandatory override reason (min 5 chars)..."
-                    className="w-full px-2.5 py-1.5 text-xs bg-red-50 border border-red-300 rounded text-slate-900"
-                  />
-                )}
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    value={rxNotes}
-                    onChange={(e) => setRxNotes(e.target.value)}
-                    placeholder="Counseling instructions / pharmacy notes (optional)..."
-                    className="flex-1 min-w-[220px] px-2.5 py-1.5 text-xs border border-slate-300 rounded"
-                  />
-                  <button
-                    type="submit"
-                    className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
-                  >
-                    Send e-Rx ({rxItems.length})
-                  </button>
-                </div>
-              </form>
+                <StructuredRxBuilder
+                  mode="opd"
+                  visitId={selectedOpenVisit?.id}
+                  patientAllergies={selectedOpenVisit?.allergies}
+                  medCatalog={medCatalog}
+                  editingRx={editingRx}
+                  onCancelEdit={() => setEditingRx(null)}
+                  onCreated={() => {
+                    loadSectionData();
+                    if (selectedOpenVisit) loadVisitDetail(selectedOpenVisit.id);
+                  }}
+                  onNotify={onNotify}
+                />
+              </div>
             )}
           </div>
         )}
@@ -1126,7 +1274,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
             <h3 className="font-display text-sm font-semibold text-slate-900">Issued Prescriptions</h3>
-            <span className="text-xs font-mono text-slate-500">{doctorPrescriptions.length} records</span>
+            <span className="text-xs font-mono text-slate-500 tabular-nums">{doctorPrescriptions.length} records</span>
           </div>
           {worklistLoading ? (
             <div className="p-8 text-center text-sm text-slate-500">Loading prescriptions...</div>
@@ -1137,40 +1285,50 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               {doctorPrescriptions.map((pr) => (
                 <div key={pr.id} className="p-4 flex flex-wrap items-start justify-between gap-3 hover:bg-slate-50/60">
                   <div className="space-y-1">
-                    <div className="font-mono text-slate-500">
-                      <span className="font-semibold text-slate-900">Rx #{pr.id}</span> · {pr.visit_number || `Visit #${pr.visit_id}`} ·{' '}
-                      <span className="capitalize">{pr.status.replace(/_/g, ' ')}</span>
+                    <div className="font-mono text-slate-500 flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">{pr.prescription_number || `Rx #${pr.id}`}</span>
+                      <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px]">
+                        {pr.prescription_type || 'OUTPATIENT'}
+                      </span>
+                      <span>· {pr.visit_number || pr.admission_number || `Visit #${pr.visit_id}`}</span>
+                      {pr.ward_name && (
+                        <span className="text-teal-800">
+                          · {pr.ward_name} {pr.room_number ? `${pr.room_number} ` : ''}{pr.bed_number || ''}
+                        </span>
+                      )}
+                      <span>·</span>
+                      <span className={`capitalize font-semibold ${pr.status === 'cancelled' || pr.status === 'discontinued' ? 'text-red-700' : 'text-slate-700'}`}>
+                        {pr.status.replace(/_/g, ' ')}
+                      </span>
                     </div>
                     <div className="font-medium text-slate-900">
                       {pr.first_name} {pr.last_name} <span className="font-mono text-slate-500">({pr.mrn})</span>
                     </div>
                     {(pr.items || []).map((it, idx) => (
                       <div key={idx} className="text-slate-700">
-                        • {it.generic_name} {it.strength} — {it.dosage}, {it.frequency} (Qty {it.quantity})
+                        • {it.generic_name} {it.strength} — {it.dosage} {it.route ? `(${it.route}) ` : ''}· {it.frequency} × {it.duration_days}d (Qty {it.quantity}, Disp {it.dispensed_qty || 0})
+                        {it.instructions ? ` · ${it.instructions}` : ''}
                       </div>
                     ))}
+                    {(pr.cancel_reason || pr.discontinue_reason) && (
+                      <div className="text-[11px] text-red-700">
+                        Reason: {pr.cancel_reason || pr.discontinue_reason}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-slate-500">
                       {pr.invoice_number ? `${pr.invoice_number} (${pr.invoice_status || 'n/a'})` : pr.patient_type}
                     </span>
+                    <RxInlineActions
+                      rx={pr}
+                      canModify={canPrescribe}
+                      onEdit={(rx) => setEditingRx(rx)}
+                      onAction={(rx, action) => setRxActionTarget({ rx, action })}
+                    />
                     <button
-                      onClick={() =>
-                        setPrintRequest({
-                          type: 'prescription',
-                          data: {
-                            prescriptionId: pr.id,
-                            visitNumber: pr.visit_number || `Visit #${pr.visit_id}`,
-                            mrn: pr.mrn,
-                            patientName: `${pr.first_name} ${pr.last_name}`,
-                            allergies: pr.allergies || 'None known',
-                            doctorName: pr.doctor_name,
-                            status: pr.status,
-                            items: pr.items || [],
-                          },
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                      onClick={() => setPrintRequest({ type: 'pharmacy_prescription', prescriptionId: pr.id, mode: 'original' })}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded whitespace-nowrap"
                     >
                       <Printer className="w-3 h-3" />
                       <span>Print Rx</span>
@@ -1181,87 +1339,510 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
             </div>
           )}
         </div>
+        <RxActionModal
+          target={rxActionTarget}
+          onClose={() => setRxActionTarget(null)}
+          onSuccess={() => {
+            loadSectionData();
+            if (selectedOpenVisit) loadVisitDetail(selectedOpenVisit.id);
+          }}
+          onNotify={onNotify}
+        />
         <PrintDocumentModal request={printRequest} onClose={() => setPrintRequest(null)} />
       </div>
     );
   }
 
+  const noteLocked = Boolean(isClosed || isNoteSigned);
+  const filteredIpdRoster = ipdRoster;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left Visit List */}
+      {/* Left Queue / Bed Roster Panel */}
       <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg overflow-hidden self-start">
         <div className="px-4 py-3 border-b border-slate-200 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-sm font-semibold text-slate-900">OPD &amp; Vital Room Queue</h2>
-            <span className="text-xs font-mono text-slate-500">{filteredVisits.length}/{visits.length}</span>
-          </div>
-          <div className="flex flex-wrap gap-1 p-1 bg-slate-100 rounded-md text-[11px] font-medium">
-            {[
-              { id: 'all', label: 'All' },
-              { id: 'vital_room', label: 'Vital Room' },
-              { id: 'doctor_queue', label: 'Doctor Queue' },
-              { id: 'results_ready', label: 'Results Ready' },
-            ].map((tab) => (
+          {canReadIpdRoster && section !== 'vitals_only' && (
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md text-xs font-medium">
               <button
-                key={tab.id}
                 type="button"
-                onClick={() => setStageFilter(tab.id as typeof stageFilter)}
-                className={`px-2.5 py-1 rounded transition-colors ${
-                  stageFilter === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setRosterMode('opd')}
+                className={`py-1.5 rounded transition-colors whitespace-nowrap ${
+                  rosterMode === 'opd' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {tab.label}
+                OPD Queue ({visits.length})
               </button>
-            ))}
-          </div>
-        </div>
-        <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
-          {filteredVisits.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">No visits in this queue stage.</div>
+              <button
+                type="button"
+                onClick={() => setRosterMode('ipd_roster')}
+                className={`py-1.5 rounded transition-colors whitespace-nowrap ${
+                  rosterMode === 'ipd_roster' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Inpatient Beds ({ipdRoster.length})
+              </button>
+            </div>
+          )}
+
+          {rosterMode === 'opd' ? (
+            <>
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-semibold text-slate-900">OPD &amp; Vital Room Queue</h2>
+                <span className="text-xs font-mono text-slate-500 tabular-nums">{filteredVisits.length}/{visits.length}</span>
+              </div>
+              <div className="flex flex-wrap gap-1 p-1 bg-slate-100 rounded-md text-[11px] font-medium">
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'vital_room', label: 'Vital Room' },
+                  { id: 'doctor_queue', label: 'Doctor Queue' },
+                  { id: 'results_ready', label: 'Results Ready' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setStageFilter(tab.id as typeof stageFilter)}
+                    className={`px-2.5 py-1 rounded transition-colors ${
+                      stageFilter === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </>
           ) : (
-            filteredVisits.map((item) => {
-              const stage = formatWorkflowStage(item);
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setSelectedVisitId(item.id)}
-                  className={`w-full text-left p-4 transition-colors ${
-                    selectedVisitId === item.id ? 'bg-teal-50/70' : 'hover:bg-slate-50'
-                  }`}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-semibold text-slate-900">Inpatient Bed-Assigned Roster</h2>
+                <span className="text-xs font-mono text-slate-500 tabular-nums">{filteredIpdRoster.length} active</span>
+              </div>
+              <input
+                value={ipdRosterSearch}
+                onChange={(e) => setIpdRosterSearch(e.target.value)}
+                placeholder="Search patient, MRN, bed..."
+                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+              />
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <select
+                  value={ipdRosterWard}
+                  onChange={(e) => setIpdRosterWard(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
                 >
-                  <div className="flex items-center justify-between text-xs font-mono gap-2">
-                    <span className="font-semibold text-slate-900">{item.visit_number}</span>
-                    <span className={stage.cls}>{stage.label}</span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between gap-2">
-                    <span className="font-medium text-sm text-slate-900">
-                      {item.first_name} {item.last_name}
+                  <option value="">All Wards</option>
+                  {wards.map((w) => (
+                    <option key={w.id} value={w.id}>{w.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={ipdRosterAcuity}
+                  onChange={(e) => setIpdRosterAcuity(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
+                >
+                  <option value="all">All Acuity</option>
+                  <option value="critical">Critical</option>
+                  <option value="guarded">Guarded</option>
+                  <option value="stable">Stable</option>
+                </select>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
+          {rosterMode === 'opd' ? (
+            filteredVisits.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">No visits in this queue stage.</div>
+            ) : (
+              filteredVisits.map((item) => {
+                const stage = formatWorkflowStage(item);
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setSelectedVisitId(item.id)}
+                    className={`w-full text-left p-4 transition-colors ${
+                      selectedVisitId === item.id ? 'bg-teal-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-mono gap-2">
+                      <span className="font-semibold text-slate-900">{item.visit_number}</span>
+                      <span className={stage.cls}>{stage.label}</span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2">
+                      <span className="font-medium text-sm text-slate-900">
+                        {item.first_name} {item.last_name}
+                      </span>
+                      <span
+                        className={`text-[11px] font-mono ${
+                          item.triage_priority === 'emergency'
+                            ? 'text-red-700 font-semibold'
+                            : item.triage_priority === 'urgent'
+                              ? 'text-amber-700 font-medium'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {item.triage_priority}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500 truncate mt-0.5">
+                      {item.mrn} · {item.doctor_name || 'Any Doctor'} · {item.chief_complaint || 'Consultation'}
+                    </div>
+                  </button>
+                );
+              })
+            )
+          ) : filteredIpdRoster.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">No assigned inpatients match the filter criteria.</div>
+          ) : (
+            filteredIpdRoster.map((adm) => (
+              <button
+                key={adm.id}
+                onClick={() => setSelectedAdmId(adm.id)}
+                className={`w-full text-left p-4 transition-colors ${
+                  selectedAdmId === adm.id ? 'bg-teal-50/70' : 'hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs font-mono gap-2">
+                  <span className="font-semibold text-slate-900">
+                    {adm.ward_name} · {adm.room_number ? `${adm.room_number} ` : ''}{adm.bed_number || 'Unplaced'}
+                  </span>
+                  <span
+                    className={`uppercase font-semibold ${
+                      adm.acuity_level === 'critical'
+                        ? 'text-red-700'
+                        : adm.acuity_level === 'guarded'
+                          ? 'text-amber-700'
+                          : 'text-emerald-700'
+                    }`}
+                  >
+                    {adm.acuity_level || 'stable'}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span className="font-medium text-sm text-slate-900">
+                    {adm.first_name} {adm.last_name}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">LOS {adm.days_stayed ?? 1}d</span>
+                </div>
+                <div className="text-xs text-slate-500 truncate mt-0.5">
+                  {adm.mrn} · {adm.admission_diagnosis}
+                </div>
+                <div className="mt-1 text-[11px] font-mono text-slate-500 tabular-nums flex flex-wrap items-center gap-2">
+                  {adm.latest_bp_systolic != null ? (
+                    <span>
+                      BP {adm.latest_bp_systolic}/{adm.latest_bp_diastolic} · SpO2 {adm.latest_spo2 ?? '-'}%
                     </span>
-                    <span
-                      className={`text-[11px] font-mono ${
-                        item.triage_priority === 'emergency'
-                          ? 'text-red-700 font-semibold'
-                          : item.triage_priority === 'urgent'
-                            ? 'text-amber-700 font-medium'
-                            : 'text-slate-400'
-                      }`}
-                    >
-                      {item.triage_priority}
-                    </span>
-                  </div>
-                  <div className="text-xs text-slate-500 truncate mt-0.5">
-                    {item.mrn} · {item.doctor_name || 'Any Doctor'} · {item.chief_complaint || 'Consultation'}
-                  </div>
-                </button>
-              );
-            })
+                  ) : (
+                    <span>Vitals pending</span>
+                  )}
+                  {adm.latest_early_warning === 1 && <span className="text-red-700 font-semibold">EWS Alert</span>}
+                  {adm.last_round_at && <span>· Round {adm.last_round_at.slice(0, 10)}</span>}
+                </div>
+              </button>
+            ))
           )}
         </div>
       </div>
 
-      {/* Right Consultation & Triage Workspace */}
+      {/* Right Workspace */}
       <div className="lg:col-span-8 space-y-6">
-        {!v ? (
+        {rosterMode === 'ipd_roster' ? (
+          !selectedAdmDetail ? (
+            <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500">
+              Select an admitted patient from your Inpatient Bed Roster to conduct ward rounds and manage orders.
+            </div>
+          ) : (() => {
+            const adm = selectedAdmDetail.admission;
+            const ipdReadOnly = adm.status === 'discharged';
+            return (
+              <>
+                <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-500">
+                      <span className="font-semibold text-slate-900">{adm.admission_number}</span>
+                      <span>·</span>
+                      <span>{adm.ward_name} · {adm.room_number ? `${adm.room_number} ` : ''}{adm.bed_number || 'No bed yet'}</span>
+                      <span>·</span>
+                      <span className="uppercase font-semibold text-teal-800">{adm.acuity_level || 'stable'}</span>
+                    </div>
+                    <h2 className="font-display text-lg font-semibold text-slate-900 mt-1">
+                      {adm.first_name} {adm.last_name} <span className="font-mono text-xs text-slate-500">({adm.mrn})</span>
+                    </h2>
+                    <div className="text-xs text-slate-600 mt-1">
+                      Attending: <strong>{adm.attending_doctor_name || adm.doctor_name}</strong>
+                      <span className="mx-2 text-slate-300">|</span>
+                      <span className={adm.allergies && adm.allergies !== 'None known' ? 'text-red-700 font-semibold' : 'text-slate-600'}>
+                        Allergies: {adm.allergies || 'None known'}
+                      </span>
+                      {adm.chronic_conditions && (
+                        <>
+                          <span className="mx-2 text-slate-300">|</span>
+                          <span>Chronic: {adm.chronic_conditions}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPrintRequest({ type: 'ipd_statement', admissionId: adm.id })}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print IPD Summary</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Unified Patient Clinical Snapshot */}
+                {snapshot && (
+                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowSnapshot((s) => !s)}
+                      className="w-full px-5 py-3 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-900 bg-slate-50/70"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <ClipboardList className="w-4 h-4 text-teal-700" />
+                        <span>Unified Patient Clinical Snapshot</span>
+                      </span>
+                      <span className="font-mono text-slate-500">{showSnapshot ? 'Hide' : 'Show'}</span>
+                    </button>
+                    {showSnapshot && (
+                      <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1">
+                          <div className="font-semibold text-slate-800">Active OPD &amp; MAR Medications</div>
+                          {snapshot.activeOpdMeds.length === 0 && snapshot.activeIpdMeds.length === 0 ? (
+                            <div className="text-slate-500">No active medications recorded.</div>
+                          ) : (
+                            <div className="space-y-0.5 text-slate-700">
+                              {snapshot.activeIpdMeds.slice(0, 4).map((m) => (
+                                <div key={`ipd-${m.id}`}>[MAR] {m.medicine_name} · {m.dose} ({m.frequency})</div>
+                              ))}
+                              {snapshot.activeOpdMeds.slice(0, 4).map((m, i) => (
+                                <div key={`opd-${i}`}>[{m.prescription_type}] {m.generic_name} {m.strength} · {m.dosage} {m.frequency}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1">
+                          <div className="font-semibold text-slate-800">Recent Diagnostics &amp; Encounters</div>
+                          <div className="text-slate-700 space-y-0.5">
+                            {snapshot.verifiedLabs.slice(0, 3).map((l) => (
+                              <div key={l.id} className="font-mono">
+                                [Lab] {l.test_code}: {l.result_value} ({l.abnormal_flag || 'normal'})
+                              </div>
+                            ))}
+                            {snapshot.finalImaging.slice(0, 2).map((im) => (
+                              <div key={im.id}>[Img] {im.exam_name}: {im.impression || 'Final'}</div>
+                            ))}
+                            {snapshot.verifiedLabs.length === 0 && snapshot.finalImaging.length === 0 && (
+                              <div className="text-slate-500">No recent finalized lab or imaging results.</div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Quick Ward Round SOAP */}
+                {!ipdReadOnly && canUpdateVisit && (
+                  <form onSubmit={handleSaveIpdQuickRound} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
+                        <Stethoscope className="w-4 h-4 text-teal-700" />
+                        <span>Ward Round Assessment (SOAP)</span>
+                      </h3>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={ipdRoundForm.round_type}
+                          onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, round_type: e.target.value })}
+                          className="px-2 py-1 border border-slate-300 rounded bg-white"
+                        >
+                          <option value="daily">Daily Round</option>
+                          <option value="admission_note">Admission Note</option>
+                          <option value="consultant_review">Consultant Review</option>
+                          <option value="night_cover">Night Cover</option>
+                          <option value="pre_discharge">Pre-Discharge</option>
+                        </select>
+                        <select
+                          value={ipdRoundForm.condition_status}
+                          onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, condition_status: e.target.value })}
+                          className="px-2 py-1 border border-slate-300 rounded bg-white"
+                        >
+                          <option value="improving">Improving</option>
+                          <option value="stable">Stable</option>
+                          <option value="guarded">Guarded</option>
+                          <option value="critical">Critical</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <textarea
+                        rows={2}
+                        value={ipdRoundForm.subjective}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, subjective: e.target.value })}
+                        placeholder="Subjective: Symptoms, overnight events..."
+                        className="px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <textarea
+                        rows={2}
+                        value={ipdRoundForm.objective}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, objective: e.target.value })}
+                        placeholder="Objective: Exam, drains, fluid balance, lab review..."
+                        className="px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <input
+                        required
+                        value={ipdRoundForm.assessment}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, assessment: e.target.value })}
+                        placeholder="Assessment * (working diagnosis / clinical progress)"
+                        className="px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <input
+                        required
+                        value={ipdRoundForm.plan}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, plan: e.target.value })}
+                        placeholder="Plan * (therapy, tests, discharge milestones)"
+                        className="px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                      <input
+                        value={ipdRoundForm.clinical_goals}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, clinical_goals: e.target.value })}
+                        placeholder="Clinical goals / milestones..."
+                        className="sm:col-span-2 px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <select
+                        value={ipdRoundForm.discharge_readiness}
+                        onChange={(e) => setIpdRoundForm({ ...ipdRoundForm, discharge_readiness: e.target.value })}
+                        className="px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="not_ready">Discharge: Not Ready</option>
+                        <option value="conditional">Discharge: Conditional</option>
+                        <option value="ready">Discharge: Ready</option>
+                      </select>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="submit"
+                        onClick={() => setIpdRoundForm((f) => ({ ...f, note_status: 'draft' }))}
+                        className="px-3.5 py-1.5 font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded whitespace-nowrap"
+                      >
+                        Save Draft Round
+                      </button>
+                      <button
+                        type="submit"
+                        onClick={() => setIpdRoundForm((f) => ({ ...f, note_status: 'signed' }))}
+                        className="px-4 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
+                      >
+                        Save &amp; Sign Round
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* Inpatient / Discharge Structured e-Rx */}
+                {canPrescribe && (
+                  <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                    <StructuredRxBuilder
+                      mode="ipd"
+                      admissionId={adm.id}
+                      patientAllergies={adm.allergies}
+                      medCatalog={medCatalog}
+                      editingRx={editingRx}
+                      onCancelEdit={() => setEditingRx(null)}
+                      onCreated={() => loadAdmDetail(adm.id)}
+                      onNotify={onNotify}
+                      disabled={ipdReadOnly}
+                    />
+                    {selectedAdmDetail.prescriptions && selectedAdmDetail.prescriptions.length > 0 && (
+                      <div className="divide-y divide-slate-100 border border-slate-200 rounded-md text-xs">
+                        {selectedAdmDetail.prescriptions.map((pr) => (
+                          <div key={pr.id} className="p-3 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-slate-500">
+                              <span>
+                                <strong className="text-slate-900">{pr.prescription_number || `Rx #${pr.id}`}</strong> · {pr.prescription_type} · {pr.status.replace(/_/g, ' ')}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <RxInlineActions
+                                  rx={pr}
+                                  canModify={canPrescribe && !ipdReadOnly}
+                                  onEdit={(rx) => setEditingRx(rx)}
+                                  onAction={(rx, action) => setRxActionTarget({ rx, action })}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setPrintRequest({ type: 'pharmacy_prescription', prescriptionId: pr.id, mode: 'original' })}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 font-sans text-[11px] font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                                >
+                                  <Printer className="w-3 h-3" />
+                                  <span>Print Rx</span>
+                                </button>
+                              </div>
+                            </div>
+                            {(pr.items || []).map((it, idx) => (
+                              <div key={idx} className="text-slate-800">
+                                • {it.generic_name} {it.strength} — {it.dosage} ({it.route || 'Oral'}), {it.frequency} × {it.duration_days}d (Qty {it.quantity})
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Recent Ward Rounds */}
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden text-xs">
+                  <div className="px-5 py-3 border-b border-slate-200 font-semibold text-slate-900">
+                    Ward Rounds History ({selectedAdmDetail.wardRounds?.length ?? 0})
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {(!selectedAdmDetail.wardRounds || selectedAdmDetail.wardRounds.length === 0) ? (
+                      <div className="p-6 text-center text-slate-500">No ward rounds documented yet.</div>
+                    ) : (
+                      selectedAdmDetail.wardRounds.map((wr) => (
+                        <div key={wr.id} className="p-4 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-slate-500">
+                            <span>
+                              <strong className="text-slate-900">{wr.doctor_name || 'Attending'}</strong> · {wr.round_type || 'daily'} ·{' '}
+                              <span className="capitalize">{wr.condition_status || 'stable'}</span> ·{' '}
+                              <span className={wr.note_status === 'signed' ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
+                                {wr.note_status || 'draft'}
+                              </span>
+                            </span>
+                            <div className="flex items-center gap-2">
+                              {wr.note_status !== 'signed' && !ipdReadOnly && canUpdateVisit && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await apiFetch(`/api/ipd/rounds/${wr.id}/sign`, { method: 'PATCH', body: JSON.stringify({}) });
+                                    onNotify('Ward round signed', 'success');
+                                    loadAdmDetail(adm.id);
+                                  }}
+                                  className="px-2 py-0.5 font-sans font-medium text-teal-800 border border-teal-300 hover:bg-teal-50 rounded"
+                                >
+                                  Sign Round
+                                </button>
+                              )}
+                              <span>{wr.recorded_at}</span>
+                            </div>
+                          </div>
+                          {wr.subjective && <div><strong>S:</strong> {wr.subjective}</div>}
+                          {wr.objective && <div><strong>O:</strong> {wr.objective}</div>}
+                          <div><strong>A:</strong> {wr.assessment}</div>
+                          <div><strong>P:</strong> {wr.plan}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </>
+            );
+          })()
+        ) : !v ? (
           <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500">
             Select a visit from the left panel to record triage vitals or conduct consultation.
           </div>
@@ -1270,12 +1851,20 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
             {/* Patient Clinical Header */}
             <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-start justify-between gap-4">
               <div>
-                <div className="flex items-center gap-2 text-xs font-mono text-slate-500">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-500">
                   <span>{v.visit_number}</span>
                   <span>·</span>
                   <span>{v.mrn}</span>
                   <span>·</span>
                   <span className="capitalize">{v.patient_type}</span>
+                  {section !== 'vitals_only' && (
+                    <>
+                      <span>·</span>
+                      <span className={isNoteSigned ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                        Note: {isNoteSigned ? 'Signed & Locked' : 'Draft'}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <h2 className="font-display text-lg font-semibold text-slate-900 mt-1">
                   {v.first_name} {v.last_name}
@@ -1286,17 +1875,33 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                   <span className={v.allergies && v.allergies !== 'None known' ? 'text-red-700 font-semibold' : 'text-slate-600'}>
                     Allergies: {v.allergies || 'None known'}
                   </span>
+                  {(v.chronic_conditions || snapshot?.chronicConditions) && (
+                    <>
+                      <span className="mx-2 text-slate-300">|</span>
+                      <span>Chronic: {v.chronic_conditions || snapshot?.chronicConditions}</span>
+                    </>
+                  )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {section !== 'vitals_only' && (
+                  <button
+                    type="button"
+                    onClick={() => setPrintRequest({ type: 'consultation_summary', visitId: v.id })}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Summary</span>
+                  </button>
+                )}
                 {section !== 'vitals_only' && !isClosed && canAdmit && (
                   <button
                     onClick={() => {
                       setAdmitDx(v.diagnosis_text || v.chief_complaint || '');
                       setShowAdmitModal(true);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 border border-teal-300 hover:bg-teal-50 rounded-md"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 border border-teal-300 hover:bg-teal-50 rounded-md whitespace-nowrap"
                   >
                     <BedDouble className="w-3.5 h-3.5" />
                     <span>Admit to Ward</span>
@@ -1305,7 +1910,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                 {section !== 'vitals_only' && !isClosed && canCloseVisit && (
                   <button
                     onClick={handleCloseVisit}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
                   >
                     <Lock className="w-3.5 h-3.5" />
                     <span>Close &amp; Lock Visit</span>
@@ -1319,6 +1924,80 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                 )}
               </div>
             </div>
+
+            {/* Unified Patient Clinical Snapshot */}
+            {section !== 'vitals_only' && snapshot && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowSnapshot((s) => !s)}
+                  className="w-full px-5 py-3 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-900 bg-slate-50/70"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <ClipboardList className="w-4 h-4 text-teal-700" />
+                    <span>Unified Patient Clinical Snapshot (History, Meds, Labs &amp; Admissions)</span>
+                  </span>
+                  <span className="font-mono text-slate-500">{showSnapshot ? 'Hide' : 'Show'}</span>
+                </button>
+                {showSnapshot && (
+                  <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1">
+                      <div className="font-semibold text-slate-800">Active Medications (OPD + IPD)</div>
+                      {snapshot.activeOpdMeds.length === 0 && snapshot.activeIpdMeds.length === 0 ? (
+                        <div className="text-slate-500">No active medications.</div>
+                      ) : (
+                        <div className="space-y-0.5 text-slate-700">
+                          {snapshot.activeOpdMeds.slice(0, 4).map((m, i) => (
+                            <div key={`opd-${i}`}>• {m.generic_name} {m.strength} ({m.dosage} {m.frequency})</div>
+                          ))}
+                          {snapshot.activeIpdMeds.slice(0, 3).map((m) => (
+                            <div key={`ipd-${m.id}`}>• [IPD] {m.medicine_name} {m.dose}</div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1">
+                      <div className="font-semibold text-slate-800">Prior Encounters &amp; Admissions</div>
+                      {snapshot.priorVisits.length === 0 && snapshot.admissions.length === 0 ? (
+                        <div className="text-slate-500">First recorded encounter.</div>
+                      ) : (
+                        <div className="space-y-0.5 text-slate-700">
+                          {snapshot.priorVisits.slice(0, 3).map((pv) => (
+                            <div key={pv.id} className="truncate">
+                              <span className="font-mono">{pv.visit_number}</span>: {pv.diagnosis_text || pv.chief_complaint || 'Consult'}
+                            </div>
+                          ))}
+                          {snapshot.admissions.slice(0, 2).map((pa) => (
+                            <div key={pa.id} className="truncate">
+                              <span className="font-mono">{pa.admission_number}</span> ({pa.ward_name}): {pa.admission_diagnosis}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1">
+                      <div className="font-semibold text-slate-800">Verified Labs &amp; Imaging</div>
+                      {snapshot.verifiedLabs.length === 0 && snapshot.finalImaging.length === 0 ? (
+                        <div className="text-slate-500">No prior verified diagnostics.</div>
+                      ) : (
+                        <div className="space-y-0.5 text-slate-700">
+                          {snapshot.verifiedLabs.slice(0, 3).map((l) => (
+                            <div key={l.id} className="font-mono truncate">
+                              {l.test_code}: {l.result_value} ({l.abnormal_flag || 'normal'})
+                            </div>
+                          ))}
+                          {snapshot.finalImaging.slice(0, 2).map((im) => (
+                            <div key={im.id} className="truncate">
+                              [{im.modality}] {im.impression || im.exam_name}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Manager Reopen Box when closed */}
             {section !== 'vitals_only' && isClosed && canReopenVisit && (
@@ -1490,96 +2169,246 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
 
             {/* OPD Consultation Notes */}
             {section !== 'vitals_only' && canUpdateVisit && (
-            <div className="bg-white border border-slate-200 rounded-lg p-5">
-              <h3 className="font-display text-sm font-semibold text-slate-900 mb-4">OPD Clinical Consultation</h3>
-              <form onSubmit={handleSaveConsult} className="space-y-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Chief Complaint</label>
-                  <input
-                    disabled={!canUpdateVisit || isClosed}
-                    value={consultForm.chief_complaint}
-                    onChange={(e) => setConsultForm({ ...consultForm, chief_complaint: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md disabled:bg-slate-50"
-                  />
+              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">OPD Clinical Consultation</h3>
+                  <span className={`text-xs font-mono ${isNoteSigned ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                    {isNoteSigned ? `Signed ${v.signed_at || ''} ${v.signed_by_name ? `by ${v.signed_by_name}` : ''}` : 'Editable Draft'}
+                  </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">History of Present Illness</label>
-                    <textarea
-                      rows={3}
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.history_notes}
-                      onChange={(e) => setConsultForm({ ...consultForm, history_notes: e.target.value })}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Physical Examination</label>
-                    <textarea
-                      rows={3}
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.exam_notes}
-                      onChange={(e) => setConsultForm({ ...consultForm, exam_notes: e.target.value })}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">ICD-10 Code</label>
-                    <input
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.diagnosis_code}
-                      onChange={(e) => setConsultForm({ ...consultForm, diagnosis_code: e.target.value })}
-                      placeholder="e.g. J20.9"
-                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Diagnosis *</label>
-                    <input
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.diagnosis_text}
-                      onChange={(e) => setConsultForm({ ...consultForm, diagnosis_text: e.target.value })}
-                      placeholder="Primary diagnosis required before closing visit"
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Treatment Plan</label>
-                    <textarea
-                      rows={2}
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.treatment_plan}
-                      onChange={(e) => setConsultForm({ ...consultForm, treatment_plan: e.target.value })}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Follow-Up Date</label>
-                    <input
-                      type="date"
-                      disabled={!canUpdateVisit || isClosed}
-                      value={consultForm.follow_up_date}
-                      onChange={(e) => setConsultForm({ ...consultForm, follow_up_date: e.target.value })}
-                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-50"
-                    />
-                  </div>
-                </div>
-                {canUpdateVisit && !isClosed && (
-                  <div className="flex justify-end pt-1">
-                    <button type="submit" className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md">
-                      Save Consultation Notes
-                    </button>
+
+                {isNoteSigned && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-950 flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>
+                      This consultation note is signed and locked against direct overwriting. Use the audited Addendum section below for follow-up clarifications.
+                    </span>
                   </div>
                 )}
-              </form>
-            </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Chief Complaint</label>
+                    <input
+                      disabled={!canUpdateVisit || noteLocked}
+                      value={consultForm.chief_complaint}
+                      onChange={(e) => setConsultForm({ ...consultForm, chief_complaint: e.target.value })}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md disabled:bg-slate-50"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">History of Present Illness</label>
+                      <textarea
+                        rows={3}
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.history_notes}
+                        onChange={(e) => setConsultForm({ ...consultForm, history_notes: e.target.value })}
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Physical Examination</label>
+                      <textarea
+                        rows={3}
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.exam_notes}
+                        onChange={(e) => setConsultForm({ ...consultForm, exam_notes: e.target.value })}
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Multi-row ICD-10 Diagnoses */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-medium text-slate-700">Structured Diagnoses (ICD-10)</label>
+                      {!noteLocked && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDiagnosesRows((prev) => [
+                              ...prev,
+                              { icd_code: '', description: '', diagnosis_type: 'secondary' },
+                            ])
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Diagnosis</span>
+                        </button>
+                      )}
+                    </div>
+                    {diagnosesRows.map((dx, idx) => (
+                      <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                        <input
+                          disabled={!canUpdateVisit || noteLocked}
+                          value={dx.icd_code}
+                          onChange={(e) => {
+                            const next = [...diagnosesRows];
+                            next[idx] = { ...dx, icd_code: e.target.value };
+                            setDiagnosesRows(next);
+                          }}
+                          placeholder="ICD-10 (e.g. J20.9)"
+                          className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded disabled:bg-slate-50"
+                        />
+                        <input
+                          disabled={!canUpdateVisit || noteLocked}
+                          value={dx.description}
+                          onChange={(e) => {
+                            const next = [...diagnosesRows];
+                            next[idx] = { ...dx, description: e.target.value };
+                            setDiagnosesRows(next);
+                          }}
+                          placeholder="Diagnosis description *"
+                          className="sm:col-span-7 px-2.5 py-1.5 text-xs border border-slate-300 rounded disabled:bg-slate-50"
+                        />
+                        <select
+                          disabled={!canUpdateVisit || noteLocked}
+                          value={dx.diagnosis_type}
+                          onChange={(e) => {
+                            const next = [...diagnosesRows];
+                            next[idx] = { ...dx, diagnosis_type: e.target.value as 'primary' | 'secondary' };
+                            setDiagnosesRows(next);
+                          }}
+                          className="sm:col-span-2 px-2 py-1.5 text-xs border border-slate-300 rounded bg-white disabled:bg-slate-50"
+                        >
+                          <option value="primary">Primary</option>
+                          <option value="secondary">Secondary</option>
+                        </select>
+                        <div className="sm:col-span-1 flex justify-end">
+                          {diagnosesRows.length > 1 && !noteLocked && (
+                            <button
+                              type="button"
+                              onClick={() => setDiagnosesRows((prev) => prev.filter((_, i) => i !== idx))}
+                              className="p-1 text-red-600 hover:bg-red-50 rounded"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Clinical Care Goals</label>
+                      <input
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.clinical_goals}
+                        onChange={(e) => setConsultForm({ ...consultForm, clinical_goals: e.target.value })}
+                        placeholder="Target clinical endpoints / monitoring criteria"
+                        className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Chronic Conditions Summary</label>
+                      <input
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.chronic_conditions}
+                        onChange={(e) => setConsultForm({ ...consultForm, chronic_conditions: e.target.value })}
+                        placeholder="e.g. Hypertension, Type 2 Diabetes"
+                        className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Treatment Plan</label>
+                      <textarea
+                        rows={2}
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.treatment_plan}
+                        onChange={(e) => setConsultForm({ ...consultForm, treatment_plan: e.target.value })}
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Follow-Up Date (Auto-Books)</label>
+                      <input
+                        type="date"
+                        disabled={!canUpdateVisit || noteLocked}
+                        value={consultForm.follow_up_date}
+                        onChange={(e) => setConsultForm({ ...consultForm, follow_up_date: e.target.value })}
+                        className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-50"
+                      />
+                    </div>
+                  </div>
+
+                  {canUpdateVisit && !noteLocked && (
+                    <div className="flex flex-wrap justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveConsult('draft')}
+                        className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                      >
+                        Save Draft
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveConsult('sign')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Sign &amp; Lock Note</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Signed-Note Addenda */}
+                {(isNoteSigned || isClosed || (visitDetail.addenda && visitDetail.addenda.length > 0)) && (
+                  <div className="pt-4 border-t border-slate-200 space-y-3 text-xs">
+                    <div className="font-semibold text-slate-800">
+                      Audited Clinical Note Addenda ({visitDetail.addenda?.length ?? 0})
+                    </div>
+                    {visitDetail.addenda && visitDetail.addenda.length > 0 && (
+                      <div className="divide-y divide-slate-100 border border-slate-200 rounded bg-slate-50/70">
+                        {visitDetail.addenda.map((ad) => (
+                          <div key={ad.id} className="p-3 space-y-1">
+                            <div className="flex justify-between font-mono text-[11px] text-slate-500">
+                              <span className="font-semibold text-slate-800">{ad.author_name || 'Clinician'}</span>
+                              <span>{ad.created_at}</span>
+                            </div>
+                            <div className="text-slate-900">{ad.addendum_text}</div>
+                            <div className="text-[11px] text-slate-500">Reason: {ad.reason}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {canUpdateVisit && (
+                      <form onSubmit={handleAddVisitAddendum} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                        <input
+                          required
+                          value={addendumForm.addendum_text}
+                          onChange={(e) => setAddendumForm({ ...addendumForm, addendum_text: e.target.value })}
+                          placeholder="Add clinical addendum..."
+                          className="sm:col-span-6 px-2.5 py-1.5 border border-slate-300 rounded"
+                        />
+                        <input
+                          required
+                          minLength={5}
+                          value={addendumForm.reason}
+                          onChange={(e) => setAddendumForm({ ...addendumForm, reason: e.target.value })}
+                          placeholder="Reason (min 5 chars)..."
+                          className="sm:col-span-4 px-2.5 py-1.5 border border-slate-300 rounded"
+                        />
+                        <button
+                          type="submit"
+                          className="sm:col-span-2 px-3 py-1.5 font-medium text-white bg-slate-900 hover:bg-slate-800 rounded whitespace-nowrap"
+                        >
+                          Add Addendum
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
-            {/* Orders: Lab, Imaging & Pharmacy */}
+            {/* Orders: Lab, Imaging, Nursing, Referrals & Pharmacy */}
             {section !== 'vitals_only' && (canReadLabOrders || canReadImagingOrders || canSeeNursingSection || canReadRx) && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {canReadLabOrders && (
@@ -1589,17 +2418,26 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                   <span>Laboratory Orders</span>
                 </h3>
                 {canOrderLab && !isClosed && (
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <select
                       value={selectedLabId}
                       onChange={(e) => setSelectedLabId(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                      className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
                     >
                       {labCatalog.map((t) => (
                         <option key={t.id} value={t.id}>
                           {t.name} (${Number(t.price).toFixed(2)})
                         </option>
                       ))}
+                    </select>
+                    <select
+                      value={labUrgency}
+                      onChange={(e) => setLabUrgency(e.target.value as UrgencyLevel)}
+                      className="px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
+                    >
+                      <option value="routine">Routine</option>
+                      <option value="urgent">Urgent</option>
+                      <option value="STAT">STAT</option>
                     </select>
                     <button
                       onClick={handleOrderLab}
@@ -1627,7 +2465,14 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                         <div key={lo.id} className="p-2.5 space-y-1.5">
                           <div className="flex justify-between items-center gap-2">
                             <div>
-                              <div className="font-medium text-slate-900">{lo.test_name}</div>
+                              <div className="font-medium text-slate-900">
+                                {lo.test_name}
+                                {lo.urgency && lo.urgency !== 'routine' && (
+                                  <span className="ml-1.5 font-mono text-[11px] uppercase text-red-700 font-semibold">
+                                    {lo.urgency}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-slate-500 font-mono">
                                 {lo.status} · Bill {lo.invoice_status || 'n/a'}
                               </div>
@@ -1712,17 +2557,26 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                 </h3>
                 {canOrderImaging && !isClosed && (
                   <div className="space-y-2">
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <select
                         value={selectedImagingId}
                         onChange={(e) => setSelectedImagingId(e.target.value)}
-                        className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                        className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
                       >
                         {imagingCatalog.map((im) => (
                           <option key={im.id} value={im.id}>
                             [{im.modality}] {im.name} (${Number(im.price).toFixed(2)})
                           </option>
                         ))}
+                      </select>
+                      <select
+                        value={imagingUrgency}
+                        onChange={(e) => setImagingUrgency(e.target.value as UrgencyLevel)}
+                        className="px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
+                      >
+                        <option value="routine">Routine</option>
+                        <option value="urgent">Urgent</option>
+                        <option value="STAT">STAT</option>
                       </select>
                       <button
                         onClick={handleOrderImaging}
@@ -1746,7 +2600,14 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                     visitDetail.imagingOrders.map((io) => (
                       <div key={io.id} className="p-2.5 space-y-1">
                         <div className="flex justify-between items-center gap-2">
-                          <span className="font-medium text-slate-900">[{io.modality}] {io.exam_name}</span>
+                          <span className="font-medium text-slate-900">
+                            [{io.modality}] {io.exam_name}
+                            {io.urgency && io.urgency !== 'routine' && (
+                              <span className="ml-1.5 font-mono text-[11px] uppercase text-red-700 font-semibold">
+                                {io.urgency}
+                              </span>
+                            )}
+                          </span>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-mono text-slate-500">{io.status.replace('_', ' ')} · Bill {io.invoice_status || 'n/a'}</span>
                             {(io.attachment_count ?? 0) > 0 && (
@@ -1889,184 +2750,139 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               </div>
               )}
 
-              {canReadRx && (
-              <div className="md:col-span-2 bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-                <div className="flex items-center justify-between">
+              {/* Specialist & Procedure Referrals */}
+              {canUpdateVisit && (
+                <div className="md:col-span-2 bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
                   <h3 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
-                    <Pill className="w-4 h-4 text-teal-700" />
-                    <span>Multi-Item e-Prescriptions</span>
+                    <Send className="w-4 h-4 text-teal-700" />
+                    <span>Specialist &amp; Procedure Referrals</span>
                   </h3>
-                  {canPrescribe && !isClosed && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRxItems((prev) => [
-                          ...prev,
-                          {
-                            medicine_id: medCatalog[0] ? String(medCatalog[0].id) : '',
-                            dosage: '1 tablet',
-                            frequency: 'Twice daily',
-                            duration_days: '5',
-                            quantity: '10',
-                            instructions: '',
-                          },
-                        ])
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add Medicine Row</span>
-                    </button>
-                  )}
-                </div>
-
-                {(rxAllergyWarnings.length > 0 || rxOverrideRequired) && (
-                  <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-900 space-y-2">
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-                      <div>
-                        <strong>Allergy Conflict Alert:</strong> Patient allergies (<em>{v.allergies}</em>) may conflict with{' '}
-                        <strong>
-                          {rxAllergyWarnings.length > 0
-                            ? rxAllergyWarnings.map((m) => m.generic_name).join(', ')
-                            : 'selected medication'}
-                        </strong>
-                        . Document clinical override justification below to proceed.
-                      </div>
-                    </div>
-                    <input
-                      required
-                      minLength={5}
-                      value={rxAllergyOverride}
-                      onChange={(e) => setRxAllergyOverride(e.target.value)}
-                      placeholder="Mandatory allergy override clinical justification (min 5 chars)..."
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-red-300 rounded text-slate-900"
-                    />
-                  </div>
-                )}
-
-                {canPrescribe && !isClosed && (
-                  <form onSubmit={handleOrderRx} className="space-y-2.5">
-                    {rxItems.map((row, idx) => (
-                      <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 bg-slate-50 border border-slate-200 rounded">
-                        <select
-                          value={row.medicine_id}
-                          onChange={(e) => {
-                            const next = [...rxItems];
-                            next[idx] = { ...row, medicine_id: e.target.value };
-                            setRxItems(next);
-                          }}
-                          className="sm:col-span-4 px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                        >
-                          {medCatalog.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.generic_name} {m.strength} (${Number(m.unit_price).toFixed(2)} · Stock: {m.stock_qty})
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          value={row.dosage}
-                          onChange={(e) => {
-                            const next = [...rxItems];
-                            next[idx] = { ...row, dosage: e.target.value };
-                            setRxItems(next);
-                          }}
-                          placeholder="Dosage"
-                          className="sm:col-span-2 px-2 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                        />
-                        <input
-                          value={row.frequency}
-                          onChange={(e) => {
-                            const next = [...rxItems];
-                            next[idx] = { ...row, frequency: e.target.value };
-                            setRxItems(next);
-                          }}
-                          placeholder="Frequency"
-                          className="sm:col-span-2 px-2 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                        />
-                        <input
-                          type="number"
-                          min={1}
-                          value={row.duration_days}
-                          onChange={(e) => {
-                            const next = [...rxItems];
-                            next[idx] = { ...row, duration_days: e.target.value };
-                            setRxItems(next);
-                          }}
-                          placeholder="Days"
-                          title="Duration (days)"
-                          className="sm:col-span-1 px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
-                        />
-                        <input
-                          type="number"
-                          min={1}
-                          value={row.quantity}
-                          onChange={(e) => {
-                            const next = [...rxItems];
-                            next[idx] = { ...row, quantity: e.target.value };
-                            setRxItems(next);
-                          }}
-                          placeholder="Qty"
-                          title="Total quantity"
-                          className="sm:col-span-2 px-2 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white"
-                        />
-                        <div className="sm:col-span-1 flex justify-end">
-                          {rxItems.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => setRxItems((prev) => prev.filter((_, i) => i !== idx))}
-                              className="p-1.5 text-red-600 hover:bg-red-50 rounded"
-                              title="Remove row"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                    <div className="flex flex-wrap items-center gap-2">
+                  {!isClosed && (
+                    <form onSubmit={handleCreateReferral} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <select
+                        value={referralForm.referral_type}
+                        onChange={(e) => setReferralForm({ ...referralForm, referral_type: e.target.value })}
+                        className="sm:col-span-2 px-2 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="specialist">Specialist</option>
+                        <option value="procedure">Procedure</option>
+                      </select>
                       <input
-                        value={rxNotes}
-                        onChange={(e) => setRxNotes(e.target.value)}
-                        placeholder="Counseling instructions / pharmacy notes (optional)..."
-                        className="flex-1 min-w-[220px] px-2.5 py-1.5 text-xs border border-slate-300 rounded"
+                        required
+                        value={referralForm.target_specialty}
+                        onChange={(e) => setReferralForm({ ...referralForm, target_specialty: e.target.value })}
+                        placeholder="Target specialty / unit (e.g. Cardiology)"
+                        className="sm:col-span-3 px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <select
+                        value={referralForm.urgency}
+                        onChange={(e) => setReferralForm({ ...referralForm, urgency: e.target.value as UrgencyLevel })}
+                        className="sm:col-span-2 px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                      >
+                        <option value="routine">Routine</option>
+                        <option value="urgent">Urgent</option>
+                        <option value="STAT">STAT</option>
+                      </select>
+                      <input
+                        required
+                        value={referralForm.reason}
+                        onChange={(e) => setReferralForm({ ...referralForm, reason: e.target.value })}
+                        placeholder="Clinical reason for referral *"
+                        className="sm:col-span-3 px-2.5 py-1.5 border border-slate-300 rounded"
                       />
                       <button
                         type="submit"
-                        className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
+                        className="sm:col-span-2 px-3 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
                       >
-                        Send e-Rx to Pharmacy Stock Check ({rxItems.length})
+                        Send Referral
                       </button>
-                    </div>
-                  </form>
+                    </form>
+                  )}
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
+                    {(!visitDetail.referrals || visitDetail.referrals.length === 0) ? (
+                      <div className="p-3 text-slate-500">No specialist or procedure referrals logged for this visit.</div>
+                    ) : (
+                      visitDetail.referrals.map((rf) => (
+                        <div key={rf.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900">
+                              [{rf.referral_type}] {rf.target_specialty}{' '}
+                              {rf.urgency !== 'routine' && <span className="font-mono text-red-700 uppercase ml-1">{rf.urgency}</span>}
+                            </div>
+                            <div className="text-slate-600">{rf.reason}</div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono capitalize text-slate-600">{rf.status}</span>
+                            {rf.status === 'pending' && !isClosed && (
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateReferralStatus(rf.id, 'scheduled')}
+                                className="px-2 py-0.5 text-[11px] font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                              >
+                                Mark Scheduled
+                              </button>
+                            )}
+                            {rf.status !== 'completed' && rf.status !== 'cancelled' && !isClosed && (
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateReferralStatus(rf.id, 'completed')}
+                                className="px-2 py-0.5 text-[11px] font-medium text-emerald-800 border border-emerald-200 hover:bg-emerald-50 rounded"
+                              >
+                                Complete
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Structured Multi-Item e-Prescriptions */}
+              {canReadRx && (
+              <div className="md:col-span-2 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                {canPrescribe && (
+                  <StructuredRxBuilder
+                    mode="opd"
+                    visitId={v.id}
+                    patientAllergies={v.allergies}
+                    medCatalog={medCatalog}
+                    editingRx={editingRx}
+                    onCancelEdit={() => setEditingRx(null)}
+                    onCreated={() => {
+                      loadVisitDetail(v.id);
+                      loadVisits();
+                    }}
+                    onNotify={onNotify}
+                    disabled={isClosed}
+                  />
                 )}
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-md text-xs">
                   {visitDetail.prescriptions.length === 0 ? (
                     <div className="p-3 text-slate-500">No prescriptions issued for this visit.</div>
                   ) : (
                     visitDetail.prescriptions.map((pr) => (
-                      <div key={pr.id} className="p-2.5">
-                        <div className="flex justify-between items-center font-mono text-slate-500">
-                          <span>Rx #{pr.id} · {pr.status}</span>
-                          <div className="flex items-center gap-2">
+                      <div key={pr.id} className="p-3 space-y-1">
+                        <div className="flex flex-wrap justify-between items-center gap-2 font-mono text-slate-500">
+                          <span>
+                            <strong className="text-slate-900">{pr.prescription_number || `Rx #${pr.id}`}</strong> · {pr.prescription_type || 'OUTPATIENT'} ·{' '}
+                            <span className={pr.status === 'cancelled' || pr.status === 'discontinued' ? 'text-red-700 font-semibold' : ''}>
+                              {pr.status.replace(/_/g, ' ')}
+                            </span>
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
                             <span>Bill {pr.invoice_status || 'n/a'}</span>
+                            <RxInlineActions
+                              rx={pr}
+                              canModify={canPrescribe && !isClosed}
+                              onEdit={(rx) => setEditingRx(rx)}
+                              onAction={(rx, action) => setRxActionTarget({ rx, action })}
+                            />
                             <button
-                              onClick={() =>
-                                setPrintRequest({
-                                  type: 'prescription',
-                                  data: {
-                                    prescriptionId: pr.id,
-                                    visitNumber: v.visit_number,
-                                    mrn: v.mrn,
-                                    patientName: `${v.first_name} ${v.last_name}`,
-                                    allergies: v.allergies,
-                                    doctorName: v.doctor_name,
-                                    status: pr.status,
-                                    items: pr.items,
-                                  },
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-2 py-0.5 font-sans text-[11px] font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                              type="button"
+                              onClick={() => setPrintRequest({ type: 'pharmacy_prescription', prescriptionId: pr.id, mode: 'original' })}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 font-sans text-[11px] font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded whitespace-nowrap"
                             >
                               <Printer className="w-3 h-3" />
                               <span>Print Rx</span>
@@ -2074,10 +2890,14 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                           </div>
                         </div>
                         {pr.items.map((it, idx) => (
-                          <div key={idx} className="mt-1 font-medium text-slate-900">
-                            {it.generic_name} {it.strength} — {it.dosage}, {it.frequency} (Qty {it.quantity})
+                          <div key={idx} className="font-medium text-slate-900">
+                            {it.generic_name} {it.strength} — {it.dosage} ({it.route || 'Oral'}), {it.frequency} × {it.duration_days}d (Qty {it.quantity}, Disp {it.dispensed_qty || 0})
+                            {it.instructions ? <span className="font-normal text-slate-500"> · {it.instructions}</span> : null}
                           </div>
                         ))}
+                        {(pr.cancel_reason || pr.discontinue_reason) && (
+                          <div className="text-[11px] text-red-700">Reason: {pr.cancel_reason || pr.discontinue_reason}</div>
+                        )}
                       </div>
                     ))
                   )}
@@ -2308,6 +3128,18 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
           </div>
         </div>
       )}
+
+      <RxActionModal
+        target={rxActionTarget}
+        onClose={() => setRxActionTarget(null)}
+        onSuccess={() => {
+          if (rosterMode === 'ipd_roster' && selectedAdmId) loadAdmDetail(selectedAdmId);
+          else if (selectedVisitId) loadVisitDetail(selectedVisitId);
+          loadVisits();
+          loadSectionData();
+        }}
+        onNotify={onNotify}
+      />
 
       <PrintDocumentModal request={printRequest} onClose={() => setPrintRequest(null)} />
     </div>

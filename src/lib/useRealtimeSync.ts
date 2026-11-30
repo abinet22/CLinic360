@@ -11,7 +11,13 @@ export type ClinicEventType =
   | 'imaging:updated'
   | 'pharmacy:updated'
   | 'finance:updated'
-  | 'notification:created';
+  | 'notification:created'
+  | 'audit:updated'
+  | 'hr:updated'
+  | 'admin:updated'
+  | 'appointment:updated'
+  | 'ipd:updated'
+  | 'store:updated';
 
 export type RealtimeStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
@@ -45,6 +51,12 @@ const STREAM_EVENTS: ClinicEventType[] = [
   'pharmacy:updated',
   'finance:updated',
   'notification:created',
+  'audit:updated',
+  'hr:updated',
+  'admin:updated',
+  'appointment:updated',
+  'ipd:updated',
+  'store:updated',
 ];
 
 function closeStream() {

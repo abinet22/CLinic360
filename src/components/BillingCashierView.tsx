@@ -27,9 +27,11 @@ interface PrintableReceipt {
     amount: number;
     payment_method: string;
     issued_at: string;
-    mrn: string;
-    first_name: string;
-    last_name: string;
+    mrn: string | null;
+    first_name: string | null;
+    last_name: string | null;
+    customer_name?: string | null;
+    customer_phone?: string | null;
     cashier_name: string;
     total_amount: number;
     paid_amount: number;
@@ -51,9 +53,15 @@ interface BillingCashierViewProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   initialSubTab?: 'invoices' | 'payments' | 'deposits' | 'approvals' | 'bypasses' | 'shifts' | 'reports';
+  focusedInvoice?: { id: number; invoiceNumber: string; ts: number } | null;
 }
 
-export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, onNotify, initialSubTab }) => {
+export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
+  user,
+  onNotify,
+  initialSubTab,
+  focusedInvoice,
+}) => {
   const [subTab, setSubTab] = useState<'invoices' | 'payments' | 'deposits' | 'approvals' | 'bypasses' | 'shifts' | 'reports'>(
     initialSubTab || 'invoices'
   );
@@ -62,6 +70,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
   const [invPage, setInvPage] = useState(1);
   const [invSearch, setInvSearch] = useState('');
   const [invStatus, setInvStatus] = useState('all');
+  const [highlightedInvoiceId, setHighlightedInvoiceId] = useState<number | null>(null);
 
   const [payReportFrom, setPayReportFrom] = useState(() => {
     const d = new Date();
@@ -158,6 +167,16 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
       setSubTab(initialSubTab);
     }
   }, [initialSubTab]);
+
+  useEffect(() => {
+    if (!focusedInvoice) return;
+    setSubTab('invoices');
+    setInvStatus('all');
+    setInvPage(1);
+    setInvSearch(focusedInvoice.invoiceNumber);
+    setHighlightedInvoiceId(focusedInvoice.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedInvoice?.ts]);
 
   useEffect(() => {
     if (!receiptPreview) return;
@@ -769,6 +788,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                 onChange={(e) => {
                   setInvSearch(e.target.value);
                   setInvPage(1);
+                  setHighlightedInvoiceId(null);
                 }}
                 placeholder="Search invoice #, MRN, or patient..."
                 className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-300 rounded-md"
@@ -788,6 +808,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                 <option value="partial">Partial</option>
                 <option value="paid">Paid</option>
                 <option value="credit_billed">Credit / Insurance</option>
+                <option value="refunded">Refunded</option>
                 <option value="voided">Voided</option>
               </select>
               <span className="font-mono text-slate-500">
@@ -825,14 +846,25 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                 {invoices.map((inv) => {
                   const balance = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
                   return (
-                    <tr key={inv.id} className="hover:bg-slate-50/70">
+                    <tr
+                      key={inv.id}
+                      className={
+                        highlightedInvoiceId === inv.id
+                          ? 'bg-teal-50/80 ring-1 ring-inset ring-teal-500'
+                          : 'hover:bg-slate-50/70'
+                      }
+                    >
                       <td className="py-3 px-4 font-mono text-xs">
                         <div className="font-semibold text-slate-900">{inv.invoice_number}</div>
                         <div className="text-slate-500 capitalize">{inv.payer_type}</div>
                       </td>
                       <td className="py-3 px-4">
-                        <div className="font-medium text-slate-900">{inv.first_name} {inv.last_name}</div>
-                        <div className="text-xs font-mono text-slate-500">{inv.mrn}</div>
+                        <div className="font-medium text-slate-900">
+                          {inv.first_name ? `${inv.first_name} ${inv.last_name || ''}`.trim() : inv.customer_name || 'Walk-In Customer'}
+                        </div>
+                        <div className="text-xs font-mono text-slate-500">
+                          {inv.mrn || inv.customer_phone || 'WALK-IN'}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 max-w-[260px]">
                         {inv.items.map((it) => `${it.description} ($${Number(it.line_total).toFixed(2)})`).join(' · ')}
@@ -851,16 +883,18 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                               ? 'text-emerald-700 font-semibold'
                               : inv.status === 'voided'
                                 ? 'text-slate-400 line-through'
-                                : inv.status === 'credit_billed'
-                                  ? 'text-sky-700 font-medium'
-                                  : 'text-amber-700 font-semibold'
+                                : inv.status === 'refunded'
+                                  ? 'text-red-700 font-semibold'
+                                  : inv.status === 'credit_billed'
+                                    ? 'text-sky-700 font-medium'
+                                    : 'text-amber-700 font-semibold'
                           }
                         >
                           {inv.status.replace('_', ' ')}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
-                        {canTakePayment && balance > 0 && inv.status !== 'voided' && (
+                        {canTakePayment && balance > 0 && inv.status !== 'voided' && inv.status !== 'refunded' && (
                           <button
                             onClick={() => {
                               setPayTarget(inv);
@@ -872,7 +906,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                             <span>Pay</span>
                           </button>
                         )}
-                        {canRequestApproval && inv.status !== 'voided' && (
+                        {canRequestApproval && inv.status !== 'voided' && inv.status !== 'refunded' && (
                           <button
                             onClick={() => {
                               setApprovalTarget(inv);
@@ -1003,8 +1037,10 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                       </div>
                     </td>
                     <td className="py-3 px-4 text-xs">
-                      <div className="font-medium text-slate-900">{ar.first_name} {ar.last_name}</div>
-                      <div className="font-mono text-slate-500">{ar.mrn}</div>
+                      <div className="font-medium text-slate-900">
+                        {ar.first_name ? `${ar.first_name} ${ar.last_name || ''}`.trim() : 'Walk-In Customer'}
+                      </div>
+                      <div className="font-mono text-slate-500">{ar.mrn || 'WALK-IN'}</div>
                     </td>
                     <td className="py-3 px-4 text-xs">
                       {ar.requested_amount !== null && (
@@ -1200,15 +1236,17 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {invoices
-                    .filter((i) => i.status !== 'voided')
+                    .filter((i) => i.status !== 'voided' && i.status !== 'refunded')
                     .map((inv) => {
                       const balance = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
                       return (
                         <tr key={inv.id} className="hover:bg-slate-50/70">
                           <td className="py-3 px-4 font-mono font-semibold text-slate-900">{inv.invoice_number}</td>
                           <td className="py-3 px-4">
-                            <div className="font-medium text-slate-900">{inv.first_name} {inv.last_name}</div>
-                            <div className="font-mono text-slate-500">{inv.mrn}</div>
+                            <div className="font-medium text-slate-900">
+                              {inv.first_name ? `${inv.first_name} ${inv.last_name || ''}`.trim() : inv.customer_name || 'Walk-In Customer'}
+                            </div>
+                            <div className="font-mono text-slate-500">{inv.mrn || inv.customer_phone || 'WALK-IN'}</div>
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums">${Number(inv.total_amount).toFixed(2)}</td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
@@ -1352,7 +1390,13 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
             </div>
             <form onSubmit={handleCollectPayment} className="p-6 space-y-4">
               <div className="text-xs text-slate-600">
-                Patient: <strong className="text-slate-900">{payTarget.first_name} {payTarget.last_name}</strong> ({payTarget.mrn})
+                Patient / Customer:{' '}
+                <strong className="text-slate-900">
+                  {payTarget.first_name
+                    ? `${payTarget.first_name} ${payTarget.last_name || ''}`.trim()
+                    : payTarget.customer_name || 'Walk-In Customer'}
+                </strong>{' '}
+                ({payTarget.mrn || payTarget.customer_phone || 'WALK-IN'})
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Amount ($)</label>
@@ -1692,8 +1736,13 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({ user, on
                   <span>{receiptPreview.receipt.invoice_number}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Patient:</span>
-                  <span>{receiptPreview.receipt.first_name} {receiptPreview.receipt.last_name} ({receiptPreview.receipt.mrn})</span>
+                  <span className="text-slate-500">Patient / Customer:</span>
+                  <span>
+                    {receiptPreview.receipt.first_name
+                      ? `${receiptPreview.receipt.first_name} ${receiptPreview.receipt.last_name || ''}`.trim()
+                      : receiptPreview.receipt.customer_name || 'Walk-In Customer'}{' '}
+                    ({receiptPreview.receipt.mrn || receiptPreview.receipt.customer_phone || 'WALK-IN'})
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Method:</span>

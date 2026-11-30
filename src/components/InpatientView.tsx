@@ -1,17 +1,43 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, BedDouble, CheckCircle2, ClipboardCheck, DollarSign, FileText, Pill, Plus, Printer, Sparkles, Stethoscope, X } from 'lucide-react';
+import {
+  Activity,
+  BedDouble,
+  CheckCircle2,
+  ClipboardCheck,
+  DollarSign,
+  FileText,
+  FlaskConical,
+  Lock,
+  Pill,
+  Plus,
+  Printer,
+  Search,
+  Sparkles,
+  Stethoscope,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
   Admission,
   Bed,
+  ImagingCatalogItem,
   IpdStatement,
   MedicationAdministration,
   Patient,
+  Prescription,
+  UrgencyLevel,
   UserContext,
   Ward,
 } from '../types';
 import { PrintDocumentModal, type PrintDocRequest } from './PrintDocumentModal';
 import { WardOccupancyChart } from './WardOccupancyChart';
+import {
+  RxActionModal,
+  RxInlineActions,
+  StructuredRxBuilder,
+  type RxMedicineOption,
+} from './clinical/StructuredRxBuilder';
 
 interface InpatientViewProps {
   user: UserContext;
@@ -24,8 +50,17 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
   const [beds, setBeds] = useState<Bed[]>([]);
   const [admissions, setAdmissions] = useState<Admission[]>([]);
   const [mar, setMar] = useState<MedicationAdministration[]>([]);
+  const [doctors, setDoctors] = useState<Array<{ id: number; full_name: string; specialty: string | null; department: string | null }>>([]);
   const [patients, setPatients] = useState<Patient[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Filter Bar
+  const [wardFilter, setWardFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [bedStatusFilter, setBedStatusFilter] = useState('all');
+  const [acuityFilter, setAcuityFilter] = useState('all');
+  const [mineOnly, setMineOnly] = useState(false);
+  const [searchFilter, setSearchFilter] = useState('');
 
   const [showAdmitModal, setShowAdmitModal] = useState(false);
   const [admitForm, setAdmitForm] = useState({
@@ -39,8 +74,16 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
   const [assignTarget, setAssignTarget] = useState<Admission | null>(null);
   const [selectedBedId, setSelectedBedId] = useState('');
 
+  const [assignDocTarget, setAssignDocTarget] = useState<Admission | null>(null);
+  const [assignDocId, setAssignDocId] = useState('');
+  const [assignAcuity, setAssignAcuity] = useState('stable');
+
   const [dischargeTarget, setDischargeTarget] = useState<Admission | null>(null);
   const [dischargeSummary, setDischargeSummary] = useState('');
+  const [dischargeCondition, setDischargeCondition] = useState('Improved');
+  const [dischargeInstructions, setDischargeInstructions] = useState('');
+  const [dischargeMedsNote, setDischargeMedsNote] = useState('');
+  const [dischargeFollowUp, setDischargeFollowUp] = useState('');
 
   const [withholdTarget, setWithholdTarget] = useState<MedicationAdministration | null>(null);
   const [withholdReason, setWithholdReason] = useState('');
@@ -52,9 +95,42 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
   // IPD Clinical Chart Modal
   const [chartAdmission, setChartAdmission] = useState<Admission | null>(null);
   const [chartDetail, setChartDetail] = useState<IpdStatement | null>(null);
-  const [chartTab, setChartTab] = useState<'rounds' | 'meds' | 'notes' | 'vitals'>('rounds');
-  const [medCatalog, setMedCatalog] = useState<Array<{ id: number; generic_name: string; strength: string }>>([]);
-  const [roundForm, setRoundForm] = useState({ subjective: '', objective: '', assessment: '', plan: '' });
+  const [chartTab, setChartTab] = useState<'rounds' | 'meds' | 'diagnostics' | 'notes' | 'vitals'>('rounds');
+  const [medCatalog, setMedCatalog] = useState<RxMedicineOption[]>([]);
+  const [labCatalog, setLabCatalog] = useState<Array<{ id: number; code: string; name: string; price: number }>>([]);
+  const [imgCatalog, setImgCatalog] = useState<ImagingCatalogItem[]>([]);
+  const [roundForm, setRoundForm] = useState({
+    round_type: 'daily',
+    condition_status: 'stable',
+    subjective: '',
+    objective: '',
+    assessment: '',
+    plan: '',
+    clinical_goals: '',
+    discharge_readiness: 'not_ready',
+    transfer_recommendation: '',
+    note_status: 'draft' as 'draft' | 'signed',
+  });
+  const [addendumDrafts, setAddendumDrafts] = useState<Record<number, { text: string; reason: string }>>({});
+  const [dischargeAddendum, setDischargeAddendum] = useState({ text: '', reason: '' });
+  const [editingRx, setEditingRx] = useState<Prescription | null>(null);
+  const [rxActionTarget, setRxActionTarget] = useState<{ rx: Prescription; action: 'cancel' | 'discontinue' } | null>(null);
+  const [discontinueMarTarget, setDiscontinueMarTarget] = useState<{ orderId: number; name: string } | null>(null);
+  const [discontinueMarReason, setDiscontinueMarReason] = useState('');
+
+  const [ipdLabId, setIpdLabId] = useState('');
+  const [ipdLabUrgency, setIpdLabUrgency] = useState<UrgencyLevel>('routine');
+  const [ipdImgId, setIpdImgId] = useState('');
+  const [ipdImgQuestion, setIpdImgQuestion] = useState('');
+  const [ipdImgUrgency, setIpdImgUrgency] = useState<UrgencyLevel>('routine');
+  const [ipdReferralForm, setIpdReferralForm] = useState({
+    referral_type: 'specialist',
+    target_specialty: '',
+    urgency: 'routine' as UrgencyLevel,
+    reason: '',
+    clinical_summary: '',
+  });
+
   const [medOrderForm, setMedOrderForm] = useState({
     medicine_id: '',
     medicine_name: '',
@@ -78,28 +154,40 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
 
   const canCreateAdmission = user.permissions.includes('ipd.admission.create');
   const canAssignBed = user.permissions.includes('ipd.bed.assign');
+  const canAssignDoctor = canCreateAdmission || canAssignBed;
   const canGiveMar = user.permissions.includes('ipd.mar.give');
   const canOrderDischarge = user.permissions.includes('ipd.discharge.create');
   const canClearDischarge = user.permissions.includes('ipd.discharge.clear');
   const canBillBed = user.permissions.includes('ipd.bed.bill');
   const canWriteRounds = canCreateAdmission || user.permissions.includes('visit.update');
   const canOrderIpdMeds = canCreateAdmission || user.permissions.includes('prescription.create');
+  const canOrderLab = user.permissions.includes('order.lab.create');
+  const canOrderImaging = user.permissions.includes('order.imaging.create');
   const canWriteNotes = canGiveMar || canAssignBed || user.permissions.includes('nursing.procedure.perform');
   const canRecordIpdVitals = canGiveMar || user.permissions.includes('vitals.create');
 
   const loadIpd = useCallback(async () => {
     setLoading(true);
     try {
+      const qs = new URLSearchParams();
+      if (wardFilter) qs.set('ward_id', wardFilter);
+      if (statusFilter !== 'all') qs.set('status', statusFilter);
+      if (bedStatusFilter !== 'all') qs.set('bed_status', bedStatusFilter);
+      if (acuityFilter !== 'all') qs.set('acuity', acuityFilter);
+      if (mineOnly) qs.set('mine', 'true');
+      if (searchFilter.trim()) qs.set('q', searchFilter.trim());
       const res = await apiFetch<{
         wards: Ward[];
         beds: Bed[];
         admissions: Admission[];
         mar: MedicationAdministration[];
-      }>('/api/ipd/overview');
+        doctors?: Array<{ id: number; full_name: string; specialty: string | null; department: string | null }>;
+      }>(`/api/ipd/overview?${qs.toString()}`);
       setWards(res.wards);
       setBeds(res.beds);
       setAdmissions(res.admissions);
       setMar(res.mar);
+      if (res.doctors) setDoctors(res.doctors);
       if (res.wards[0]) {
         setAdmitForm((prev) => (prev.ward_id ? prev : { ...prev, ward_id: String(res.wards[0].id) }));
       }
@@ -108,7 +196,7 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, [onNotify, wardFilter, statusFilter, bedStatusFilter, acuityFilter, mineOnly, searchFilter]);
 
   useEffect(() => {
     loadIpd();
@@ -123,11 +211,29 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
         .catch(() => {});
     }
     if (canOrderIpdMeds) {
-      apiFetch<{ medicines: Array<{ id: number; generic_name: string; strength: string }> }>('/api/catalog/medicines')
+      apiFetch<{ medicines: RxMedicineOption[] }>('/api/catalog/medicines')
         .then((mRes) => setMedCatalog(mRes.medicines || []))
         .catch(() => {});
     }
-  }, [loadIpd, canCreateAdmission, canOrderIpdMeds, user.permissions]);
+    if (canOrderLab) {
+      apiFetch<{ labTests?: Array<{ id: number; code: string; name: string; price: number }>; tests?: Array<{ id: number; code: string; name: string; price: number }> }>('/api/catalog/lab-tests')
+        .then((lRes) => {
+          const list = lRes.labTests || lRes.tests || [];
+          setLabCatalog(list);
+          if (list[0]) setIpdLabId(String(list[0].id));
+        })
+        .catch(() => {});
+    }
+    if (canOrderImaging) {
+      apiFetch<{ imagingCatalog?: ImagingCatalogItem[]; catalog?: ImagingCatalogItem[] }>('/api/catalog/imaging')
+        .then((iRes) => {
+          const list = iRes.imagingCatalog || iRes.catalog || [];
+          setImgCatalog(list);
+          if (list[0]) setIpdImgId(String(list[0].id));
+        })
+        .catch(() => {});
+    }
+  }, [loadIpd, canCreateAdmission, canOrderIpdMeds, canOrderLab, canOrderImaging, user.permissions]);
 
   async function loadChartStatement(admId: number) {
     try {
@@ -142,20 +248,187 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
     setChartAdmission(adm);
     setChartTab('rounds');
     setChartDetail(null);
+    setEditingRx(null);
     loadChartStatement(adm.id);
   }
 
-  async function handleSaveRound(e: React.FormEvent) {
+  async function handleSaveRound(e: React.FormEvent, overrideStatus?: 'draft' | 'signed') {
     e.preventDefault();
     if (!chartAdmission) return;
     try {
+      const noteStatus = overrideStatus || roundForm.note_status;
       await apiFetch(`/api/ipd/admissions/${chartAdmission.id}/rounds`, {
         method: 'POST',
-        body: JSON.stringify(roundForm),
+        body: JSON.stringify({
+          round_type: roundForm.round_type,
+          condition_status: roundForm.condition_status,
+          subjective: roundForm.subjective,
+          objective: roundForm.objective,
+          assessment: roundForm.assessment,
+          plan: roundForm.plan,
+          clinical_goals: roundForm.clinical_goals || undefined,
+          discharge_readiness: roundForm.discharge_readiness,
+          transfer_recommendation: roundForm.transfer_recommendation || undefined,
+          note_status: noteStatus,
+        }),
       });
-      onNotify('Ward round SOAP note recorded', 'success');
-      setRoundForm({ subjective: '', objective: '', assessment: '', plan: '' });
+      onNotify(noteStatus === 'signed' ? 'Ward round signed and locked' : 'Ward round draft saved', 'success');
+      setRoundForm((prev) => ({
+        ...prev,
+        subjective: '',
+        objective: '',
+        assessment: '',
+        plan: '',
+        clinical_goals: '',
+        transfer_recommendation: '',
+      }));
       loadChartStatement(chartAdmission.id);
+      loadIpd();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleSignRound(roundId: number) {
+    if (!chartAdmission) return;
+    try {
+      await apiFetch(`/api/ipd/rounds/${roundId}/sign`, { method: 'PATCH', body: JSON.stringify({}) });
+      onNotify('Ward round signed and locked', 'success');
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleAddRoundAddendum(roundId: number) {
+    if (!chartAdmission) return;
+    const draft = addendumDrafts[roundId];
+    if (!draft || !draft.text.trim() || draft.reason.trim().length < 5) {
+      onNotify('Enter addendum text and a clinical reason (min 5 chars)', 'error');
+      return;
+    }
+    try {
+      await apiFetch(`/api/ipd/rounds/${roundId}/addenda`, {
+        method: 'POST',
+        body: JSON.stringify({ addendum_text: draft.text.trim(), reason: draft.reason.trim() }),
+      });
+      onNotify('Post-sign round addendum recorded', 'success');
+      setAddendumDrafts((prev) => {
+        const next = { ...prev };
+        delete next[roundId];
+        return next;
+      });
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleAddDischargeAddendum(e: React.FormEvent) {
+    e.preventDefault();
+    if (!chartAdmission) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${chartAdmission.id}/discharge-addendum`, {
+        method: 'POST',
+        body: JSON.stringify({ note: dischargeAddendum.text, reason: dischargeAddendum.reason }),
+      });
+      onNotify('Post-discharge addendum appended', 'success');
+      setDischargeAddendum({ text: '', reason: '' });
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleDiscontinueMarOrder(e: React.FormEvent) {
+    e.preventDefault();
+    if (!discontinueMarTarget || !chartAdmission) return;
+    try {
+      await apiFetch(`/api/ipd/medication-orders/${discontinueMarTarget.orderId}/discontinue`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: discontinueMarReason }),
+      });
+      onNotify(`Medication order stopped and future MAR slots voided`, 'success');
+      setDiscontinueMarTarget(null);
+      setDiscontinueMarReason('');
+      loadChartStatement(chartAdmission.id);
+      loadIpd();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleOrderIpdLab(e: React.FormEvent) {
+    e.preventDefault();
+    if (!chartAdmission || !ipdLabId) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${chartAdmission.id}/orders/lab`, {
+        method: 'POST',
+        body: JSON.stringify({ test_id: Number(ipdLabId), urgency: ipdLabUrgency }),
+      });
+      onNotify(`Inpatient lab order placed (${ipdLabUrgency})`, 'success');
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleOrderIpdImaging(e: React.FormEvent) {
+    e.preventDefault();
+    if (!chartAdmission || !ipdImgId) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${chartAdmission.id}/orders/imaging`, {
+        method: 'POST',
+        body: JSON.stringify({
+          catalog_id: Number(ipdImgId),
+          clinical_question: ipdImgQuestion || undefined,
+          urgency: ipdImgUrgency,
+        }),
+      });
+      onNotify(`Inpatient imaging order placed (${ipdImgUrgency})`, 'success');
+      setIpdImgQuestion('');
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleOrderIpdReferral(e: React.FormEvent) {
+    e.preventDefault();
+    if (!chartAdmission) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${chartAdmission.id}/referrals`, {
+        method: 'POST',
+        body: JSON.stringify(ipdReferralForm),
+      });
+      onNotify('Inpatient specialist/procedure referral created', 'success');
+      setIpdReferralForm({
+        referral_type: 'specialist',
+        target_specialty: '',
+        urgency: 'routine',
+        reason: '',
+        clinical_summary: '',
+      });
+      loadChartStatement(chartAdmission.id);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  }
+
+  async function handleAssignDoctorSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!assignDocTarget) return;
+    try {
+      await apiFetch(`/api/ipd/admissions/${assignDocTarget.id}/assign-doctor`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          attending_doctor_id: assignDocId ? Number(assignDocId) : undefined,
+          acuity_level: assignAcuity,
+        }),
+      });
+      onNotify(`Updated attending physician & acuity for ${assignDocTarget.admission_number}`, 'success');
+      setAssignDocTarget(null);
+      loadIpd();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -308,11 +581,21 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
     try {
       await apiFetch(`/api/ipd/admissions/${dischargeTarget.id}/discharge-order`, {
         method: 'POST',
-        body: JSON.stringify({ discharge_summary: dischargeSummary }),
+        body: JSON.stringify({
+          discharge_summary: dischargeSummary,
+          discharge_condition: dischargeCondition,
+          discharge_instructions: dischargeInstructions || undefined,
+          discharge_medications_note: dischargeMedsNote || undefined,
+          follow_up_date: dischargeFollowUp || undefined,
+        }),
       });
       onNotify(`Discharge ordered for ${dischargeTarget.admission_number} · Cashier clearance notified`, 'success');
       setDischargeTarget(null);
       setDischargeSummary('');
+      setDischargeCondition('Improved');
+      setDischargeInstructions('');
+      setDischargeMedsNote('');
+      setDischargeFollowUp('');
       loadIpd();
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -402,68 +685,155 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
         )}
       </div>
 
+      {/* Ward / Bed / Acuity / Attending Filter Bar */}
+      <div className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-wrap items-center gap-2.5 text-xs">
+        <div className="relative flex-1 min-w-[200px] max-w-xs">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={searchFilter}
+            onChange={(e) => setSearchFilter(e.target.value)}
+            placeholder="Filter patient, MRN, adm #, room, bed..."
+            className="w-full pl-8 pr-2.5 py-1.5 border border-slate-300 rounded-md"
+          />
+        </div>
+        <select
+          value={wardFilter}
+          onChange={(e) => setWardFilter(e.target.value)}
+          className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+        >
+          <option value="">All Wards</option>
+          {wards.map((w) => (
+            <option key={w.id} value={w.id}>{w.name}</option>
+          ))}
+        </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+        >
+          <option value="all">All Adm Statuses</option>
+          <option value="ordered">Ordered</option>
+          <option value="admitted">Admitted</option>
+          <option value="discharge_ordered">Discharge Ordered</option>
+          <option value="discharged">Discharged</option>
+        </select>
+        <select
+          value={bedStatusFilter}
+          onChange={(e) => setBedStatusFilter(e.target.value)}
+          className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+        >
+          <option value="all">All Bed States</option>
+          <option value="vacant">Vacant</option>
+          <option value="occupied">Occupied</option>
+          <option value="cleaning">Cleaning</option>
+          <option value="out_of_service">Out of Service</option>
+        </select>
+        <select
+          value={acuityFilter}
+          onChange={(e) => setAcuityFilter(e.target.value)}
+          className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+        >
+          <option value="all">All Acuity</option>
+          <option value="critical">Critical</option>
+          <option value="guarded">Guarded</option>
+          <option value="stable">Stable</option>
+        </select>
+        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-md cursor-pointer bg-slate-50">
+          <input type="checkbox" checked={mineOnly} onChange={(e) => setMineOnly(e.target.checked)} />
+          <span>My Patients Only</span>
+        </label>
+      </div>
+
       {/* Ward Bed Board */}
       {subTab === 'beds' && (
         <div className="space-y-5">
-          {wards.map((ward) => {
-            const wardBeds = beds.filter((b) => b.ward_id === ward.id);
-            const occupiedCount = wardBeds.filter((b) => b.status === 'occupied').length;
-            return (
-              <div key={ward.id} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
-                  <div>
-                    <h3 className="font-display text-sm font-semibold text-slate-900">
-                      {ward.name} <span className="font-mono text-xs text-slate-500">({ward.code})</span>
-                    </h3>
-                    <div className="text-xs text-slate-500 capitalize">
-                      {(ward as Ward & { department?: string }).department || ward.ward_type || 'Inpatient'} ward · Daily tariff ${Number(ward.daily_tariff).toFixed(2)}
+          {wards
+            .filter((w) => !wardFilter || String(w.id) === wardFilter)
+            .map((ward) => {
+              const allWardBeds = beds.filter((b) => b.ward_id === ward.id);
+              const wardBeds = allWardBeds.filter((b) => {
+                if (bedStatusFilter !== 'all' && b.status !== bedStatusFilter) return false;
+                if (acuityFilter !== 'all' && b.status === 'occupied' && (b.acuity_level || 'stable') !== acuityFilter) return false;
+                if (searchFilter.trim()) {
+                  const q = searchFilter.trim().toLowerCase();
+                  const txt = `${b.bed_number} ${b.room_number || ''} ${b.first_name || ''} ${b.last_name || ''} ${b.mrn || ''} ${b.admission_number || ''}`.toLowerCase();
+                  if (!txt.includes(q)) return false;
+                }
+                return true;
+              });
+              const occupiedCount = allWardBeds.filter((b) => b.status === 'occupied').length;
+              return (
+                <div key={ward.id} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-slate-900">
+                        {ward.name} <span className="font-mono text-xs text-slate-500">({ward.code})</span>
+                      </h3>
+                      <div className="text-xs text-slate-500 capitalize">
+                        {(ward as Ward & { department?: string }).department || ward.ward_type || 'Inpatient'} ward · Daily tariff ${Number(ward.daily_tariff).toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="text-xs font-mono text-slate-700 tabular-nums">
+                      {occupiedCount} / {allWardBeds.length} occupied
                     </div>
                   </div>
-                  <div className="text-xs font-mono text-slate-700 tabular-nums">
-                    {occupiedCount} / {wardBeds.length} occupied
-                  </div>
-                </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
-                  {wardBeds.map((bed) => (
-                    <div key={bed.id} className="p-4 flex flex-col justify-between gap-3">
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono text-sm font-semibold text-slate-900">{bed.bed_number}</span>
-                          <span
-                            className={`text-xs font-medium capitalize ${
-                              bed.status === 'occupied'
-                                ? 'text-teal-800'
-                                : bed.status === 'cleaning'
-                                  ? 'text-amber-700'
-                                  : bed.status === 'out_of_service'
-                                    ? 'text-red-700'
-                                    : 'text-emerald-700'
-                            }`}
-                          >
-                            {bed.status.replace('_', ' ')}
-                          </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+                    {wardBeds.map((bed) => (
+                      <div key={bed.id} className="p-4 flex flex-col justify-between gap-3">
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono text-sm font-semibold text-slate-900">
+                              {bed.room_number ? `Rm ${bed.room_number} · ` : ''}
+                              {bed.bed_number}
+                            </span>
+                            <span
+                              className={`text-xs font-medium capitalize ${
+                                bed.status === 'occupied'
+                                  ? 'text-teal-800'
+                                  : bed.status === 'cleaning'
+                                    ? 'text-amber-700'
+                                    : bed.status === 'out_of_service'
+                                      ? 'text-red-700'
+                                      : 'text-emerald-700'
+                              }`}
+                            >
+                              {bed.status.replace('_', ' ')}
+                            </span>
+                          </div>
+
+                          {bed.status === 'occupied' && bed.first_name ? (
+                            <div className="mt-2 text-xs">
+                              <div className="font-medium text-slate-900">
+                                {bed.first_name} {bed.last_name}
+                              </div>
+                              <div className="font-mono text-slate-500 mt-0.5">
+                                {bed.mrn} · {bed.admission_number}
+                              </div>
+                              {bed.acuity_level && (
+                                <div
+                                  className={`text-[11px] uppercase font-semibold mt-0.5 ${
+                                    bed.acuity_level === 'critical'
+                                      ? 'text-red-700'
+                                      : bed.acuity_level === 'guarded'
+                                        ? 'text-amber-700'
+                                        : 'text-emerald-700'
+                                  }`}
+                                >
+                                  Acuity: {bed.acuity_level}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="mt-2 text-xs text-slate-500">
+                              {bed.status === 'cleaning'
+                                ? 'Housekeeping turnover required'
+                                : bed.status === 'out_of_service'
+                                  ? 'Maintenance hold'
+                                  : 'Ready for patient placement'}
+                            </div>
+                          )}
                         </div>
-
-                        {bed.status === 'occupied' && bed.first_name ? (
-                          <div className="mt-2 text-xs">
-                            <div className="font-medium text-slate-900">
-                              {bed.first_name} {bed.last_name}
-                            </div>
-                            <div className="font-mono text-slate-500 mt-0.5">
-                              {bed.mrn} · {bed.admission_number}
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="mt-2 text-xs text-slate-500">
-                            {bed.status === 'cleaning'
-                              ? 'Housekeeping turnover required'
-                              : bed.status === 'out_of_service'
-                                ? 'Maintenance hold'
-                                : 'Ready for patient placement'}
-                          </div>
-                        )}
-                      </div>
 
                       {canAssignBed && bed.status !== 'occupied' && (
                         <div className="pt-2 border-t border-slate-100 flex items-center gap-2">
@@ -527,7 +897,20 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                     <tr key={adm.id} className="hover:bg-slate-50/70">
                       <td className="py-3 px-4 font-mono text-xs">
                         <div className="font-semibold text-slate-900">{adm.admission_number}</div>
-                        <div className="text-slate-500">{adm.doctor_name}</div>
+                        <div className="text-slate-500">{adm.attending_doctor_name || adm.doctor_name}</div>
+                        {adm.acuity_level && (
+                          <div
+                            className={`uppercase font-semibold mt-0.5 ${
+                              adm.acuity_level === 'critical'
+                                ? 'text-red-700'
+                                : adm.acuity_level === 'guarded'
+                                  ? 'text-amber-700'
+                                  : 'text-emerald-700'
+                            }`}
+                          >
+                            {adm.acuity_level}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-medium text-slate-900">
@@ -536,10 +919,20 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                         <div className="text-xs font-mono text-slate-500">
                           {adm.mrn} · Allergies: {adm.allergies || 'None'}
                         </div>
+                        {adm.latest_bp_systolic != null && (
+                          <div className="text-[11px] font-mono text-slate-500 tabular-nums mt-0.5">
+                            BP {adm.latest_bp_systolic}/{adm.latest_bp_diastolic}
+                            {adm.latest_spo2 != null ? ` · SpO2 ${adm.latest_spo2}%` : ''}
+                            {adm.latest_early_warning ? ' · EARLY WARNING' : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-xs">
                         <div className="font-medium text-slate-900">{adm.ward_name}</div>
-                        <div className="font-mono text-slate-500">{adm.bed_number || 'Unassigned'}</div>
+                        <div className="font-mono text-slate-500">
+                          {adm.room_number ? `Rm ${adm.room_number} · ` : ''}
+                          {adm.bed_number || 'Unassigned'}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-xs font-mono tabular-nums space-y-0.5">
                         <div className="text-slate-900">
@@ -559,8 +952,13 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-700 max-w-[230px]">
                         <div>{adm.admission_diagnosis}</div>
+                        {adm.last_round_at && (
+                          <div className="mt-0.5 text-[11px] font-mono text-slate-500">
+                            Last round: {String(adm.last_round_at).slice(0, 16)}
+                          </div>
+                        )}
                         {adm.discharge_summary && (
-                          <div className="mt-1 text-slate-500 truncate">Summary: {adm.discharge_summary}</div>
+                          <div className="mt-0.5 text-slate-500 truncate">Summary: {adm.discharge_summary}</div>
                         )}
                       </td>
                       <td className="py-3 px-4 text-xs">
@@ -593,6 +991,19 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                           <Printer className="w-3 h-3" />
                           <span>Statement</span>
                         </button>
+                        {canAssignDoctor && adm.status !== 'discharged' && (
+                          <button
+                            onClick={() => {
+                              setAssignDocTarget(adm);
+                              setAssignDocId(String(adm.attending_doctor_id || adm.admitting_doctor_id || ''));
+                              setAssignAcuity(adm.acuity_level || 'stable');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded"
+                          >
+                            <UserCheck className="w-3 h-3" />
+                            <span>Assign MD</span>
+                          </button>
+                        )}
                         {canBillBed && adm.status !== 'discharged' && (
                           <button
                             onClick={() => handleAccrueBed(adm)}
@@ -864,33 +1275,130 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
       {/* Discharge Order Modal */}
       {dischargeTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-lg w-full">
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
               <h3 className="font-display text-base font-semibold text-slate-900">
-                Order Discharge · {dischargeTarget.admission_number}
+                Order Structured Discharge · {dischargeTarget.admission_number}
               </h3>
               <button onClick={() => setDischargeTarget(null)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleOrderDischarge} className="p-6 space-y-4">
+            <form onSubmit={handleOrderDischarge} className="p-6 space-y-3.5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Condition at Discharge *</label>
+                  <select
+                    value={dischargeCondition}
+                    onChange={(e) => setDischargeCondition(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="Improved">Improved</option>
+                    <option value="Stable">Stable</option>
+                    <option value="Unchanged">Unchanged</option>
+                    <option value="Referred Out">Referred Out</option>
+                    <option value="Against Medical Advice">Against Medical Advice (AMA)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Follow-up Appointment Date</label>
+                  <input
+                    type="date"
+                    value={dischargeFollowUp}
+                    onChange={(e) => setDischargeFollowUp(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+              </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Clinical Discharge Summary *</label>
+                <label className="block font-medium text-slate-700 mb-1">Clinical Discharge Summary *</label>
                 <textarea
                   required
                   rows={3}
                   value={dischargeSummary}
                   onChange={(e) => setDischargeSummary(e.target.value)}
-                  placeholder="Condition at discharge, home medications, follow-up instructions..."
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
+                  placeholder="Hospital course, key investigations, final clinical summary..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Patient Discharge Instructions</label>
+                <textarea
+                  rows={2}
+                  value={dischargeInstructions}
+                  onChange={(e) => setDischargeInstructions(e.target.value)}
+                  placeholder="Wound care, diet, red-flag return precautions..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Discharge Medication Reconciliation Note</label>
+                <input
+                  value={dischargeMedsNote}
+                  onChange={(e) => setDischargeMedsNote(e.target.value)}
+                  placeholder="Home regimen & stopped inpatient drugs..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md"
                 />
               </div>
               <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setDischargeTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-md">
+                <button type="button" onClick={() => setDischargeTarget(null)} className="px-4 py-2 border border-slate-300 rounded-md">
                   Cancel
                 </button>
-                <button type="submit" className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md">
+                <button type="submit" className="px-4 py-2 font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md">
                   Submit &amp; Request Cashier Clearance
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Assign Attending Physician & Acuity Modal */}
+      {assignDocTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Assign Physician &amp; Acuity · {assignDocTarget.admission_number}
+              </h3>
+              <button onClick={() => setAssignDocTarget(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleAssignDoctorSubmit} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Attending Physician</label>
+                <select
+                  value={assignDocId}
+                  onChange={(e) => setAssignDocId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">Keep current ({assignDocTarget.attending_doctor_name || assignDocTarget.doctor_name})</option>
+                  {doctors.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.full_name} {d.department ? `(${d.department})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Clinical Acuity Level</label>
+                <select
+                  value={assignAcuity}
+                  onChange={(e) => setAssignAcuity(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="stable">Stable</option>
+                  <option value="guarded">Guarded</option>
+                  <option value="critical">Critical</option>
+                </select>
+              </div>
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
+                <button type="button" onClick={() => setAssignDocTarget(null)} className="px-4 py-2 border border-slate-300 rounded-md">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-2 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md">
+                  Save Assignment
                 </button>
               </div>
             </form>
@@ -991,27 +1499,52 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
       {/* Inpatient Clinical Chart Modal */}
       {chartAdmission && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-lg max-w-4xl w-full max-h-[90vh] flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-5xl w-full max-h-[92vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900">
                   Inpatient Clinical Chart · {chartAdmission.admission_number}
                 </h3>
-                <div className="text-xs text-slate-500 mt-0.5">
-                  {chartAdmission.first_name} {chartAdmission.last_name} ({chartAdmission.mrn}) ·{' '}
-                  {chartAdmission.ward_name} {chartAdmission.bed_number || 'Unassigned'} · Dx: {chartAdmission.admission_diagnosis}
+                <div className="text-xs text-slate-600 mt-0.5 flex flex-wrap gap-x-2">
+                  <span className="font-medium text-slate-900">
+                    {chartAdmission.first_name} {chartAdmission.last_name} ({chartAdmission.mrn})
+                  </span>
+                  <span>· {chartAdmission.ward_name}</span>
+                  {chartAdmission.room_number && <span>· Rm {chartAdmission.room_number}</span>}
+                  <span>· {chartAdmission.bed_number || 'Unassigned'}</span>
+                  <span>· Attending: {chartAdmission.attending_doctor_name || chartAdmission.doctor_name}</span>
+                  <span
+                    className={`font-semibold uppercase ${
+                      chartAdmission.allergies && chartAdmission.allergies !== 'None known'
+                        ? 'text-red-700'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    · Allergies: {chartAdmission.allergies || 'None'}
+                  </span>
                 </div>
               </div>
-              <button onClick={() => setChartAdmission(null)} className="text-slate-400 hover:text-slate-700">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPrintRequest({ type: 'ipd_statement', admissionId: chartAdmission.id })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Chart &amp; Statement</span>
+                </button>
+                <button onClick={() => setChartAdmission(null)} className="text-slate-400 hover:text-slate-700">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="px-6 pt-3 border-b border-slate-200 flex flex-wrap gap-1 bg-slate-50/70">
               {(
                 [
                   { id: 'rounds', label: `Ward Rounds (${chartDetail?.wardRounds?.length ?? 0})`, Icon: Stethoscope },
-                  { id: 'meds', label: `Medication Orders (${chartDetail?.medicationOrders?.length ?? 0})`, Icon: Pill },
+                  { id: 'meds', label: `Medications & e-Rx (${(chartDetail?.prescriptions?.length ?? 0) + (chartDetail?.medicationOrders?.length ?? 0)})`, Icon: Pill },
+                  { id: 'diagnostics', label: `Diagnostics & Referrals (${(chartDetail?.labOrders?.length ?? 0) + (chartDetail?.imagingOrders?.length ?? 0)})`, Icon: FlaskConical },
                   { id: 'notes', label: `Nursing Notes (${chartDetail?.nursingNotes?.length ?? 0})`, Icon: FileText },
                   { id: 'vitals', label: `IPD Vitals (${chartDetail?.vitals?.length ?? 0})`, Icon: Activity },
                 ] as const
@@ -1020,7 +1553,7 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                   key={id}
                   type="button"
                   onClick={() => setChartTab(id)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                     chartTab === id
                       ? 'border-teal-700 text-teal-800 bg-white'
                       : 'border-transparent text-slate-600 hover:text-slate-900'
@@ -1040,8 +1573,42 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                   {chartTab === 'rounds' && (
                     <div className="space-y-4">
                       {canWriteRounds && chartAdmission.status !== 'discharged' && (
-                        <form onSubmit={handleSaveRound} className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-                          <div className="font-semibold text-slate-900">Record Doctor Ward Round (SOAP)</div>
+                        <form onSubmit={(e) => handleSaveRound(e)} className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">Record Doctor Ward Round (SOAP)</span>
+                            <div className="flex flex-wrap gap-2">
+                              <select
+                                value={roundForm.round_type}
+                                onChange={(e) => setRoundForm({ ...roundForm, round_type: e.target.value })}
+                                className="px-2 py-1 border border-slate-300 rounded bg-white"
+                              >
+                                <option value="daily">Daily Ward Round</option>
+                                <option value="admission_note">Admission Note</option>
+                                <option value="consultant_review">Consultant Review</option>
+                                <option value="night_cover">Night / Cross-Cover</option>
+                                <option value="pre_discharge">Pre-Discharge Review</option>
+                              </select>
+                              <select
+                                value={roundForm.condition_status}
+                                onChange={(e) => setRoundForm({ ...roundForm, condition_status: e.target.value })}
+                                className="px-2 py-1 border border-slate-300 rounded bg-white"
+                              >
+                                <option value="improving">Improving</option>
+                                <option value="stable">Stable</option>
+                                <option value="guarded">Guarded</option>
+                                <option value="critical">Critical</option>
+                              </select>
+                              <select
+                                value={roundForm.discharge_readiness}
+                                onChange={(e) => setRoundForm({ ...roundForm, discharge_readiness: e.target.value })}
+                                className="px-2 py-1 border border-slate-300 rounded bg-white"
+                              >
+                                <option value="not_ready">Discharge: Not Ready</option>
+                                <option value="conditional">Discharge: Conditional</option>
+                                <option value="ready">Discharge: Ready</option>
+                              </select>
+                            </div>
+                          </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
                               <label className="block text-slate-600 mb-1">Subjective</label>
@@ -1083,30 +1650,156 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
                               />
                             </div>
+                            <div>
+                              <label className="block text-slate-600 mb-1">Clinical Goals</label>
+                              <input
+                                value={roundForm.clinical_goals}
+                                onChange={(e) => setRoundForm({ ...roundForm, clinical_goals: e.target.value })}
+                                placeholder="e.g. Wean O2, mobilize with physio..."
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-slate-600 mb-1">Transfer / Escalation Recommendation</label>
+                              <input
+                                value={roundForm.transfer_recommendation}
+                                onChange={(e) => setRoundForm({ ...roundForm, transfer_recommendation: e.target.value })}
+                                placeholder="e.g. Step-down to general ward or ICU eval"
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              />
+                            </div>
                           </div>
-                          <div className="flex justify-end">
-                            <button type="submit" className="px-4 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded">
-                              Save Ward Round
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="submit"
+                              onClick={() => setRoundForm((prev) => ({ ...prev, note_status: 'draft' }))}
+                              className="px-3.5 py-1.5 font-medium text-slate-800 border border-slate-300 bg-white hover:bg-slate-50 rounded"
+                            >
+                              Save Draft
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => handleSaveRound(e, 'signed')}
+                              className="inline-flex items-center gap-1 px-4 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
+                            >
+                              <Lock className="w-3 h-3" />
+                              <span>Save &amp; Sign Round</span>
                             </button>
                           </div>
                         </form>
                       )}
+
+                      {chartAdmission.status === 'discharged' && canWriteRounds && (
+                        <form onSubmit={handleAddDischargeAddendum} className="p-4 bg-amber-50/60 border border-amber-200 rounded-md space-y-2.5">
+                          <div className="font-semibold text-amber-900">Post-Discharge Clinical Addendum (Immutable Record)</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <input
+                              required
+                              value={dischargeAddendum.text}
+                              onChange={(e) => setDischargeAddendum({ ...dischargeAddendum, text: e.target.value })}
+                              placeholder="Delayed culture result, follow-up clarification..."
+                              className="sm:col-span-2 px-2.5 py-1.5 border border-amber-300 rounded bg-white"
+                            />
+                            <input
+                              required
+                              minLength={5}
+                              value={dischargeAddendum.reason}
+                              onChange={(e) => setDischargeAddendum({ ...dischargeAddendum, reason: e.target.value })}
+                              placeholder="Mandatory reason (min 5 chars)"
+                              className="px-2.5 py-1.5 border border-amber-300 rounded bg-white"
+                            />
+                          </div>
+                          <div className="flex justify-end">
+                            <button type="submit" className="px-3.5 py-1.5 font-medium text-white bg-amber-700 hover:bg-amber-800 rounded">
+                              Append Discharge Addendum
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
                       <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
                         {(!chartDetail.wardRounds || chartDetail.wardRounds.length === 0) ? (
                           <div className="p-6 text-center text-slate-500">No ward rounds documented yet.</div>
                         ) : (
-                          chartDetail.wardRounds.map((wr) => (
-                            <div key={wr.id} className="p-4 space-y-1.5">
-                              <div className="flex justify-between text-slate-500 font-mono">
-                                <span className="font-semibold text-slate-800">{wr.doctor_name || 'Attending'}</span>
-                                <span>{wr.recorded_at}</span>
+                          chartDetail.wardRounds.map((wr) => {
+                            const isSigned = wr.note_status === 'signed';
+                            const roundAddenda = (chartDetail.addenda || []).filter(
+                              (a) => a.entity_type === 'ward_round' && Number(a.entity_id) === wr.id
+                            );
+                            return (
+                              <div key={wr.id} className="p-4 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-500 font-mono">
+                                  <span className="font-semibold text-slate-800">
+                                    {wr.doctor_name || 'Attending'} · {wr.round_type || 'daily'}
+                                    {wr.condition_status ? ` · ${wr.condition_status}` : ''}
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <span className={isSigned ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                                      {isSigned ? 'SIGNED' : 'DRAFT'}
+                                    </span>
+                                    <span>{wr.recorded_at}</span>
+                                    {!isSigned && canWriteRounds && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSignRound(wr.id)}
+                                        className="px-2 py-0.5 text-[11px] font-sans font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
+                                      >
+                                        Sign Round
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                {wr.subjective && <div><strong className="text-slate-600">S:</strong> {wr.subjective}</div>}
+                                {wr.objective && <div><strong className="text-slate-600">O:</strong> {wr.objective}</div>}
+                                <div><strong className="text-slate-700">A:</strong> {wr.assessment}</div>
+                                <div><strong className="text-slate-700">P:</strong> {wr.plan}</div>
+                                {wr.clinical_goals && <div className="text-slate-600"><strong>Goals:</strong> {wr.clinical_goals}</div>}
+                                {roundAddenda.length > 0 && (
+                                  <div className="mt-2 pt-2 border-t border-slate-100 space-y-1">
+                                    {roundAddenda.map((ad) => (
+                                      <div key={ad.id} className="text-[11px] text-slate-700 bg-slate-50 p-2 rounded">
+                                        <strong>Addendum ({ad.author_name || 'Clinician'}):</strong> {ad.addendum_text}{' '}
+                                        <span className="text-slate-500">[{ad.reason}]</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                {isSigned && canWriteRounds && (
+                                  <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+                                    <input
+                                      value={addendumDrafts[wr.id]?.text || ''}
+                                      onChange={(e) =>
+                                        setAddendumDrafts((prev) => ({
+                                          ...prev,
+                                          [wr.id]: { text: e.target.value, reason: prev[wr.id]?.reason || '' },
+                                        }))
+                                      }
+                                      placeholder="Addendum text..."
+                                      className="flex-1 min-w-[160px] px-2 py-1 border border-slate-300 rounded"
+                                    />
+                                    <input
+                                      value={addendumDrafts[wr.id]?.reason || ''}
+                                      onChange={(e) =>
+                                        setAddendumDrafts((prev) => ({
+                                          ...prev,
+                                          [wr.id]: { text: prev[wr.id]?.text || '', reason: e.target.value },
+                                        }))
+                                      }
+                                      placeholder="Reason (min 5 chars)"
+                                      className="w-44 px-2 py-1 border border-slate-300 rounded"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAddRoundAddendum(wr.id)}
+                                      className="px-2.5 py-1 font-medium text-teal-800 border border-teal-300 hover:bg-teal-50 rounded"
+                                    >
+                                      Add Addendum
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                              {wr.subjective && <div><strong className="text-slate-600">S:</strong> {wr.subjective}</div>}
-                              {wr.objective && <div><strong className="text-slate-600">O:</strong> {wr.objective}</div>}
-                              <div><strong className="text-slate-700">A:</strong> {wr.assessment}</div>
-                              <div><strong className="text-slate-700">P:</strong> {wr.plan}</div>
-                            </div>
-                          ))
+                            );
+                          })
                         )}
                       </div>
                     </div>
@@ -1114,9 +1807,76 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
 
                   {chartTab === 'meds' && (
                     <div className="space-y-4">
+                      {canOrderIpdMeds && (
+                        <StructuredRxBuilder
+                          mode="ipd"
+                          admissionId={chartAdmission.id}
+                          visitId={chartAdmission.visit_id || undefined}
+                          patientAllergies={chartAdmission.allergies}
+                          medCatalog={medCatalog}
+                          editingRx={editingRx}
+                          onCancelEdit={() => setEditingRx(null)}
+                          onCreated={() => {
+                            loadChartStatement(chartAdmission.id);
+                            loadIpd();
+                          }}
+                          onNotify={onNotify}
+                          disabled={chartAdmission.status === 'discharged'}
+                        />
+                      )}
+
+                      {chartDetail.prescriptions && chartDetail.prescriptions.length > 0 && (
+                        <div className="border border-slate-200 rounded-md overflow-hidden">
+                          <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-900">
+                            Inpatient &amp; Discharge E-Prescriptions
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {chartDetail.prescriptions.map((pr) => (
+                              <div key={pr.id} className="p-3.5 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-mono font-semibold text-slate-900">
+                                    {pr.prescription_number || `RX-#${pr.id}`}{' '}
+                                    <span className="font-sans text-teal-800 uppercase">[{pr.prescription_type || 'INPATIENT'}]</span>{' '}
+                                    <span className="font-sans font-normal text-slate-500 capitalize">
+                                      · {pr.status.replace(/_/g, ' ')}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <RxInlineActions
+                                      rx={pr}
+                                      canModify={canOrderIpdMeds}
+                                      onEdit={(target) => setEditingRx(target)}
+                                      onAction={(target, action) => setRxActionTarget({ rx: target, action })}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPrintRequest({ type: 'pharmacy_prescription', prescriptionId: pr.id, mode: 'original' })
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded"
+                                    >
+                                      <Printer className="w-3 h-3" />
+                                      <span>Print</span>
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="space-y-1">
+                                  {(pr.items || []).map((it) => (
+                                    <div key={it.id} className="text-slate-700">
+                                      • <strong>{it.generic_name} {it.strength}</strong> — {it.dosage} ({it.route || 'Oral'}) · {it.frequency} × {it.duration_days}d · Qty {it.quantity}
+                                      {it.prn_condition ? ` · PRN: ${it.prn_condition}` : ''}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       {canOrderIpdMeds && chartAdmission.status !== 'discharged' && (
                         <form onSubmit={handleSaveMedOrder} className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-                          <div className="font-semibold text-slate-900">Order Inpatient Medication (Auto-Schedules MAR)</div>
+                          <div className="font-semibold text-slate-900">Quick Direct MAR Order (Nurse Administration Schedule)</div>
                           <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
                             {medCatalog.length > 0 && (
                               <div className="sm:col-span-2">
@@ -1208,9 +1968,10 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                           </div>
                         </form>
                       )}
+
                       <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
                         {(!chartDetail.medicationOrders || chartDetail.medicationOrders.length === 0) ? (
-                          <div className="p-6 text-center text-slate-500">No inpatient medication orders yet.</div>
+                          <div className="p-6 text-center text-slate-500">No inpatient MAR orders yet.</div>
                         ) : (
                           chartDetail.medicationOrders.map((mo) => (
                             <div key={mo.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
@@ -1221,11 +1982,230 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                                 <div className="text-slate-500 font-mono">
                                   {mo.route} · {mo.frequency}{mo.prn === 1 ? ' (PRN)' : ''} · Ordered by {mo.ordered_by_name || 'Clinician'}
                                 </div>
+                                {mo.discontinue_reason && (
+                                  <div className="text-red-700 text-[11px] mt-0.5">
+                                    Stopped ({mo.discontinued_by_name || 'MD'}): {mo.discontinue_reason}
+                                  </div>
+                                )}
                               </div>
-                              <div className="font-mono text-slate-600">{mo.status} · {mo.created_at}</div>
+                              <div className="flex items-center gap-2 font-mono">
+                                <span className={mo.status === 'stopped' ? 'text-red-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+                                  {mo.status}
+                                </span>
+                                {mo.status === 'active' && canOrderIpdMeds && chartAdmission.status !== 'discharged' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDiscontinueMarTarget({ orderId: mo.id, name: mo.medicine_name })}
+                                    className="px-2 py-0.5 font-sans text-[11px] font-medium text-red-700 border border-red-200 hover:bg-red-50 rounded"
+                                  >
+                                    Discontinue MAR
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           ))
                         )}
+                      </div>
+                    </div>
+                  )}
+
+                  {chartTab === 'diagnostics' && (
+                    <div className="space-y-4">
+                      {chartAdmission.status !== 'discharged' && (
+                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                          {canOrderLab && (
+                            <form onSubmit={handleOrderIpdLab} className="p-3.5 bg-slate-50 border border-slate-200 rounded space-y-2.5">
+                              <div className="font-semibold text-slate-900">Order Inpatient Lab</div>
+                              <select
+                                value={ipdLabId}
+                                onChange={(e) => setIpdLabId(e.target.value)}
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              >
+                                {labCatalog.map((t) => (
+                                  <option key={t.id} value={t.id}>{t.code} — {t.name}</option>
+                                ))}
+                              </select>
+                              <div className="flex gap-2">
+                                <select
+                                  value={ipdLabUrgency}
+                                  onChange={(e) => setIpdLabUrgency(e.target.value as UrgencyLevel)}
+                                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
+                                >
+                                  <option value="routine">Routine</option>
+                                  <option value="urgent">Urgent</option>
+                                  <option value="STAT">STAT</option>
+                                </select>
+                                <button type="submit" className="flex-1 px-3 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded">
+                                  Order Lab
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          {canOrderImaging && (
+                            <form onSubmit={handleOrderIpdImaging} className="p-3.5 bg-slate-50 border border-slate-200 rounded space-y-2.5">
+                              <div className="font-semibold text-slate-900">Order Inpatient Imaging</div>
+                              <select
+                                value={ipdImgId}
+                                onChange={(e) => setIpdImgId(e.target.value)}
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              >
+                                {imgCatalog.map((ic) => (
+                                  <option key={ic.id} value={ic.id}>[{ic.modality}] {ic.name}</option>
+                                ))}
+                              </select>
+                              <input
+                                value={ipdImgQuestion}
+                                onChange={(e) => setIpdImgQuestion(e.target.value)}
+                                placeholder="Clinical question..."
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              />
+                              <div className="flex gap-2">
+                                <select
+                                  value={ipdImgUrgency}
+                                  onChange={(e) => setIpdImgUrgency(e.target.value as UrgencyLevel)}
+                                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
+                                >
+                                  <option value="routine">Routine</option>
+                                  <option value="urgent">Urgent</option>
+                                  <option value="STAT">STAT</option>
+                                </select>
+                                <button type="submit" className="flex-1 px-3 py-1.5 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded">
+                                  Order Scan
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          {canWriteRounds && (
+                            <form onSubmit={handleOrderIpdReferral} className="p-3.5 bg-slate-50 border border-slate-200 rounded space-y-2.5">
+                              <div className="font-semibold text-slate-900">Specialist / Procedure Referral</div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <select
+                                  value={ipdReferralForm.referral_type}
+                                  onChange={(e) => setIpdReferralForm({ ...ipdReferralForm, referral_type: e.target.value })}
+                                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
+                                >
+                                  <option value="specialist">Specialist Consult</option>
+                                  <option value="procedure">Inpatient Procedure</option>
+                                  <option value="physiotherapy">Physiotherapy</option>
+                                  <option value="external">External Transfer</option>
+                                </select>
+                                <select
+                                  value={ipdReferralForm.urgency}
+                                  onChange={(e) => setIpdReferralForm({ ...ipdReferralForm, urgency: e.target.value as UrgencyLevel })}
+                                  className="px-2 py-1.5 border border-slate-300 rounded bg-white"
+                                >
+                                  <option value="routine">Routine</option>
+                                  <option value="urgent">Urgent</option>
+                                  <option value="STAT">STAT</option>
+                                </select>
+                              </div>
+                              <input
+                                required
+                                value={ipdReferralForm.target_specialty}
+                                onChange={(e) => setIpdReferralForm({ ...ipdReferralForm, target_specialty: e.target.value })}
+                                placeholder="Target specialty / service..."
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              />
+                              <div className="flex gap-2">
+                                <input
+                                  required
+                                  value={ipdReferralForm.reason}
+                                  onChange={(e) => setIpdReferralForm({ ...ipdReferralForm, reason: e.target.value })}
+                                  placeholder="Clinical reason..."
+                                  className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                                />
+                                <button type="submit" className="px-3 py-1.5 font-medium text-white bg-slate-900 hover:bg-slate-800 rounded">
+                                  Refer
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        <div className="border border-slate-200 rounded-md overflow-hidden">
+                          <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-900">
+                            Inpatient Lab &amp; Imaging Orders
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {(!chartDetail.labOrders?.length && !chartDetail.imagingOrders?.length) ? (
+                              <div className="p-4 text-center text-slate-500">No diagnostic orders linked to this admission.</div>
+                            ) : (
+                              <>
+                                {(chartDetail.labOrders || []).map((l) => (
+                                  <div key={`il-${l.id}`} className="p-3 flex items-center justify-between gap-2">
+                                    <div>
+                                      <div className="font-semibold text-slate-900">
+                                        {l.test_name}{' '}
+                                        {l.urgency && l.urgency !== 'routine' && (
+                                          <span className="font-mono text-red-700 uppercase">[{l.urgency}]</span>
+                                        )}
+                                      </div>
+                                      <div className="font-mono text-slate-500">
+                                        {l.result_value ? `${l.result_value} ${l.unit || ''}` : l.status}
+                                      </div>
+                                    </div>
+                                    {l.status === 'verified' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPrintRequest({ type: 'lab', orderId: l.id })}
+                                        className="px-2 py-1 border border-slate-200 rounded hover:bg-slate-50"
+                                      >
+                                        Report
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                                {(chartDetail.imagingOrders || []).map((im) => (
+                                  <div key={`ii-${im.id}`} className="p-3 flex items-center justify-between gap-2">
+                                    <div>
+                                      <div className="font-semibold text-slate-900">
+                                        [{im.modality}] {im.exam_name}{' '}
+                                        {im.urgency && im.urgency !== 'routine' && (
+                                          <span className="font-mono text-red-700 uppercase">[{im.urgency}]</span>
+                                        )}
+                                      </div>
+                                      <div className="text-slate-600">{im.impression || im.status}</div>
+                                    </div>
+                                    {im.status === 'reported_final' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPrintRequest({ type: 'imaging', orderId: im.id })}
+                                        className="px-2 py-1 border border-slate-200 rounded hover:bg-slate-50"
+                                      >
+                                        Report
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="border border-slate-200 rounded-md overflow-hidden">
+                          <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-900">
+                            Referrals &amp; Consult Requests
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {(!chartDetail.referrals || chartDetail.referrals.length === 0) ? (
+                              <div className="p-4 text-center text-slate-500">No specialist or procedure referrals recorded.</div>
+                            ) : (
+                              chartDetail.referrals.map((rf) => (
+                                <div key={rf.id} className="p-3 space-y-0.5">
+                                  <div className="flex justify-between font-semibold text-slate-900">
+                                    <span>{rf.target_specialty} ({rf.referral_type})</span>
+                                    <span className="font-mono uppercase text-teal-800">{rf.urgency} · {rf.status}</span>
+                                  </div>
+                                  <div className="text-slate-600">{rf.reason}</div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1365,6 +2345,56 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
           </div>
         </div>
       )}
+
+      {/* Discontinue Direct MAR Order Modal */}
+      {discontinueMarTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Discontinue MAR Order · {discontinueMarTarget.name}
+              </h3>
+              <button onClick={() => setDiscontinueMarTarget(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleDiscontinueMarOrder} className="p-6 space-y-4 text-xs">
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded text-amber-900">
+                Stopping this MAR order immediately cancels all remaining due medication administration slots.
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Mandatory Reason * (min 3 chars)</label>
+                <input
+                  required
+                  minLength={3}
+                  value={discontinueMarReason}
+                  onChange={(e) => setDiscontinueMarReason(e.target.value)}
+                  placeholder="e.g. Course completed or switched to oral step-down"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                />
+              </div>
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
+                <button type="button" onClick={() => setDiscontinueMarTarget(null)} className="px-4 py-2 border border-slate-300 rounded-md">
+                  Keep Active
+                </button>
+                <button type="submit" className="px-4 py-2 font-medium text-white bg-red-700 hover:bg-red-800 rounded-md">
+                  Confirm Discontinue
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <RxActionModal
+        target={rxActionTarget}
+        onClose={() => setRxActionTarget(null)}
+        onSuccess={() => {
+          if (chartAdmission) loadChartStatement(chartAdmission.id);
+          loadIpd();
+        }}
+        onNotify={onNotify}
+      />
 
       <PrintDocumentModal request={printRequest} onClose={() => setPrintRequest(null)} />
     </div>

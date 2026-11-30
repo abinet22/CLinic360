@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Calendar, FlaskConical, Stethoscope, Users } from 'lucide-react';
+import { ArrowRight, BedDouble, Calendar, FlaskConical, Stethoscope, Users } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import { useAuth } from '../../lib/authContext';
 import { useRealtimeSync } from '../../lib/useRealtimeSync';
+import type { DoctorAssignedAdmission } from '../../types';
 import {
   DashboardHeader,
   DashboardSkeleton,
@@ -20,6 +21,9 @@ interface DoctorDashboardData {
     todayAppointments: number;
     pendingLabs: number;
     pendingImaging: number;
+    inpatientAssigned?: number;
+    signedConsultsToday?: number;
+    pendingPrescriptions?: number;
   };
   assignedQueue: Array<{
     visit_id: number;
@@ -39,6 +43,7 @@ interface DoctorDashboardData {
     spo2: number | null;
     early_warning_flag: number | null;
   }>;
+  assignedAdmissions?: DoctorAssignedAdmission[];
   todayAppointments: Array<{
     id: number;
     appointment_date: string;
@@ -110,7 +115,7 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
   }, [loadData]);
 
   useRealtimeSync(
-    ['visit:updated', 'queue:updated', 'lab:updated', 'imaging:updated', 'appointment:updated'],
+    ['visit:updated', 'queue:updated', 'lab:updated', 'imaging:updated', 'appointment:updated', 'ipd:updated', 'pharmacy:updated'],
     () => loadData()
   );
 
@@ -122,39 +127,52 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
     <div className="space-y-6">
       <DashboardHeader
         title="Physician Clinical Dashboard"
-        subtitle={`Assigned OPD caseload for ${user.fullName}`}
+        subtitle={`Assigned OPD & inpatient caseload for ${user.fullName}`}
         scopeLabel="Strict Doctor-Patient Scope"
         refreshing={refreshing}
         onRefresh={() => loadData(true)}
         primaryAction={{
-          label: 'Open OPD Consultations',
+          label: 'Open OPD & Ward Rounds',
           onClick: () => onNavigate('clinical', 'consultations'),
         }}
       />
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 bg-white border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
-            <span>My Waiting Queue</span>
+            <span>OPD Waiting Queue</span>
             <Stethoscope className="w-4 h-4 text-teal-700" />
           </div>
           <div className="font-display text-2xl font-bold text-slate-900 mt-1 tabular-nums">
             {m?.waitingQueue ?? 0}
           </div>
           <div className="text-xs text-slate-500 mt-1 tabular-nums">
-            {m?.activeConsultations ?? 0} open visits · {m?.resultsReady ?? 0} results ready
+            {m?.activeConsultations ?? 0} open · {m?.resultsReady ?? 0} results ready
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
-            <span>My Assigned Patients</span>
+            <span>Inpatient Caseload</span>
+            <BedDouble className="w-4 h-4 text-teal-700" />
+          </div>
+          <div className="font-display text-2xl font-bold text-slate-900 mt-1 tabular-nums">
+            {m?.inpatientAssigned ?? 0}
+          </div>
+          <div className="text-xs text-slate-500 mt-1">Assigned bed patients</div>
+        </div>
+
+        <div className="p-5">
+          <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
+            <span>Assigned Patients</span>
             <Users className="w-4 h-4 text-slate-500" />
           </div>
           <div className="font-display text-2xl font-bold text-slate-900 mt-1 tabular-nums">
             {m?.assignedPatients ?? 0}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Active clinic panel</div>
+          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+            {m?.signedConsultsToday ?? 0} signed note(s) today
+          </div>
         </div>
 
         <div className="p-5">
@@ -170,14 +188,14 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
-            <span>Pending Diagnostics</span>
+            <span>Pending Orders &amp; Rx</span>
             <FlaskConical className="w-4 h-4 text-amber-600" />
           </div>
           <div className="font-display text-2xl font-bold text-slate-900 mt-1 tabular-nums">
             {(m?.pendingLabs ?? 0) + (m?.pendingImaging ?? 0)}
           </div>
           <div className="text-xs text-slate-500 mt-1 tabular-nums">
-            {m?.pendingLabs ?? 0} lab · {m?.pendingImaging ?? 0} imaging orders
+            {m?.pendingLabs ?? 0} lab · {m?.pendingImaging ?? 0} img · {m?.pendingPrescriptions ?? 0} active Rx
           </div>
         </div>
       </div>
@@ -187,7 +205,7 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
             <div>
               <h2 className="font-display text-sm font-semibold text-slate-900">Assigned Consultation Queue</h2>
-              <p className="text-xs text-slate-500">Patients assigned directly to you, prioritized by triage</p>
+              <p className="text-xs text-slate-500">OPD patients assigned directly to you, prioritized by triage</p>
             </div>
             <button
               type="button"
@@ -211,8 +229,8 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
                 </button>
               </div>
             ) : (
-              data.assignedQueue.map((v) => (
-                <div key={v.visit_id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+              data.assignedQueue.map((v, idx) => (
+                <div key={`queue-${v.visit_id}-${v.ticket_number ?? idx}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
                   <div className="min-w-0">
                     <div className="font-medium text-slate-900 truncate">
                       {v.first_name} {v.last_name}{' '}
@@ -238,8 +256,79 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
             <div>
-              <h2 className="font-display text-sm font-semibold text-slate-900">Diagnostic Orders & Results</h2>
-              <p className="text-xs text-slate-500">Lab and radiology updates for your assigned visits</p>
+              <h2 className="font-display text-sm font-semibold text-slate-900">Inpatient Bed-Assigned Roster</h2>
+              <p className="text-xs text-slate-500">Active ward patients under your admitting or attending care</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('ipd')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <span>Ward Board</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {!data?.assignedAdmissions?.length ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No active inpatient bed assignments under your care.
+              </div>
+            ) : (
+              data.assignedAdmissions.map((adm, idx) => {
+                const bpSys = adm.latest_bp_systolic ?? adm.bp_systolic;
+                const bpDia = adm.latest_bp_diastolic ?? adm.bp_diastolic;
+                const spo2Val = adm.latest_spo2 ?? adm.spo2;
+                const ewsFlag = adm.latest_early_warning ?? adm.early_warning_flag;
+                return (
+                <div key={`adm-${adm.id ?? adm.admission_id ?? adm.admission_number ?? idx}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 truncate">
+                      {adm.first_name} {adm.last_name}{' '}
+                      <span className="font-mono text-slate-400">· {adm.mrn}</span>
+                    </div>
+                    <div className="text-slate-600 truncate mt-0.5">
+                      <span className="font-medium text-slate-800">{adm.ward_name}</span>
+                      {adm.room_number ? ` · Rm ${adm.room_number}` : ''}
+                      {adm.bed_number ? ` · Bed ${adm.bed_number}` : ' · Bed Pending'}
+                      {adm.days_stayed ? ` · Day ${adm.days_stayed}` : ''}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500 mt-0.5 tabular-nums truncate">
+                      {bpSys != null ? `BP ${bpSys}/${bpDia}` : 'Vitals pending'}
+                      {spo2Val != null ? ` · SpO2 ${spo2Val}%` : ''}
+                      {ewsFlag ? ' · EARLY WARNING' : ''}
+                      {adm.last_round_at ? ` · Round ${String(adm.last_round_at).slice(0, 10)}` : ' · No round logged'}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div
+                      className={`uppercase font-semibold ${
+                        adm.acuity_level === 'critical'
+                          ? 'text-red-700'
+                          : adm.acuity_level === 'guarded'
+                            ? 'text-amber-700'
+                            : 'text-emerald-700'
+                      }`}
+                    >
+                      {adm.acuity_level || 'stable'}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-400 mt-0.5 capitalize">
+                      {adm.status.replace('_', ' ')}
+                    </div>
+                  </div>
+                </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">Diagnostic Orders &amp; Results</h2>
+              <p className="text-xs text-slate-500">Lab and radiology updates for your assigned visits &amp; beds</p>
             </div>
             <button
               type="button"
@@ -257,8 +346,8 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
               </div>
             ) : (
               <>
-                {data.pendingLabResults.slice(0, 5).map((lab) => (
-                  <div key={`lab-${lab.id}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                {data.pendingLabResults.slice(0, 5).map((lab, idx) => (
+                  <div key={`lab-${lab.id ?? idx}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
                     <div className="min-w-0">
                       <div className="font-medium text-slate-900 truncate">
                         {lab.test_name} <span className="font-mono text-slate-400">· {lab.test_code}</span>
@@ -277,8 +366,8 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
                     </div>
                   </div>
                 ))}
-                {data.pendingImagingResults.slice(0, 4).map((img) => (
-                  <div key={`img-${img.id}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                {data.pendingImagingResults.slice(0, 4).map((img, idx) => (
+                  <div key={`img-${img.id ?? idx}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
                     <div className="min-w-0">
                       <div className="font-medium text-slate-900 truncate">
                         {img.exam_name} <span className="font-mono text-slate-400">· {img.modality}</span>
@@ -297,44 +386,45 @@ export const DoctorDashboard: React.FC<RoleDashboardProps> = ({ onNavigate }) =>
             )}
           </div>
         </div>
-      </div>
 
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="font-display text-sm font-semibold text-slate-900">Upcoming Assigned Appointments</h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('appointments')}
-            className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 whitespace-nowrap"
-          >
-            <span>My Schedule</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
-        <div className="divide-y divide-slate-100">
-          {!data?.todayAppointments?.length ? (
-            <div className="p-6 text-center text-xs text-slate-500">No upcoming appointments assigned.</div>
-          ) : (
-            data.todayAppointments.map((appt) => (
-              <div key={appt.id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
-                <div className="min-w-0">
-                  <div className="font-medium text-slate-900 truncate">
-                    {appt.first_name} {appt.last_name}{' '}
-                    <span className="font-mono text-slate-400">· {appt.mrn}</span>
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <h2 className="font-display text-sm font-semibold text-slate-900">Upcoming Assigned Appointments</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('appointments')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <span>My Schedule</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {!data?.todayAppointments?.length ? (
+              <div className="p-6 text-center text-xs text-slate-500">No upcoming appointments assigned.</div>
+            ) : (
+              data.todayAppointments.map((appt, idx) => (
+                <div key={`appt-${appt.id ?? idx}`} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 truncate">
+                      {appt.first_name} {appt.last_name}{' '}
+                      <span className="font-mono text-slate-400">· {appt.mrn}</span>
+                    </div>
+                    <div className="text-slate-500 truncate mt-0.5">{appt.visit_type}</div>
                   </div>
-                  <div className="text-slate-500 truncate mt-0.5">{appt.visit_type}</div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="font-mono text-slate-900 tabular-nums">
-                    {appt.appointment_date} {appt.start_time}
+                  <div className="text-right shrink-0">
+                    <div className="font-mono text-slate-900 tabular-nums">
+                      {appt.appointment_date} {appt.start_time}
+                    </div>
+                    <div className={`text-[11px] mt-0.5 ${statusTextTone(appt.status)}`}>{appt.status}</div>
                   </div>
-                  <div className={`text-[11px] mt-0.5 ${statusTextTone(appt.status)}`}>{appt.status}</div>
                 </div>
-              </div>
-            ))
-          )}
+              ))
+            )}
+          </div>
         </div>
       </div>
     </div>
   );
 };
+

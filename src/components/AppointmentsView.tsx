@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarDays, CalendarOff, CalendarPlus, Check, Clock, List, Trash2, X } from 'lucide-react';
+import { CalendarDays, CalendarOff, CalendarPlus, Check, Clock, List, Search, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type { Appointment, DoctorBlock, Patient, UserContext } from '../types';
@@ -13,11 +13,12 @@ interface DoctorOption {
 interface AppointmentsViewProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  focusedAppointment?: { id: number; date?: string; patientName?: string; ts: number } | null;
 }
 
 const GRID_HOURS = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00'];
 
-export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNotify }) => {
+export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNotify, focusedAppointment }) => {
   const todayStr = new Date().toISOString().slice(0, 10);
 
   const [viewMode, setViewMode] = useState<'table' | 'calendar'>('table');
@@ -28,6 +29,8 @@ export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNoti
   const [dateFilter, setDateFilter] = useState('');
   const [calendarDate, setCalendarDate] = useState(todayStr);
   const [doctorFilter, setDoctorFilter] = useState('');
+  const [textFilter, setTextFilter] = useState('');
+  const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [showBookModal, setShowBookModal] = useState(false);
   const [showBlockModal, setShowBlockModal] = useState(false);
@@ -90,6 +93,16 @@ export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNoti
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!focusedAppointment) return;
+    setViewMode('table');
+    setDateFilter(focusedAppointment.date || '');
+    setDoctorFilter('');
+    setTextFilter(focusedAppointment.patientName || '');
+    setHighlightedId(focusedAppointment.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedAppointment?.ts]);
 
   useRealtimeSync(['visit:updated', 'queue:updated', 'payment:confirmed'], () => {
     loadData();
@@ -243,11 +256,29 @@ export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNoti
             </select>
           )}
 
-          {viewMode === 'table' && (dateFilter || (!isDoctorOnly && doctorFilter)) && (
+          {viewMode === 'table' && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={textFilter}
+                onChange={(e) => {
+                  setTextFilter(e.target.value);
+                  setHighlightedId(null);
+                }}
+                placeholder="Filter by patient, MRN, phone..."
+                className="w-48 sm:w-56 pl-8 pr-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+              />
+            </div>
+          )}
+
+          {viewMode === 'table' && (dateFilter || textFilter || (!isDoctorOnly && doctorFilter)) && (
             <button
               onClick={() => {
                 setDateFilter('');
                 setDoctorFilter('');
+                setTextFilter('');
+                setHighlightedId(null);
               }}
               className="text-xs text-slate-500 hover:text-slate-900 underline"
             >
@@ -470,8 +501,28 @@ export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNoti
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {appointments.map((a) => (
-                    <tr key={a.id} className="hover:bg-slate-50/70">
+                  {appointments
+                    .filter((a) => {
+                      const q = textFilter.trim().toLowerCase();
+                      if (!q) return true;
+                      const fullName = `${a.first_name || ''} ${a.last_name || ''}`.toLowerCase();
+                      return (
+                        String(a.id) === q.replace(/^#/, '') ||
+                        fullName.includes(q) ||
+                        (a.mrn || '').toLowerCase().includes(q) ||
+                        (a.phone || '').toLowerCase().includes(q) ||
+                        (a.doctor_name || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((a) => (
+                    <tr
+                      key={a.id}
+                      className={
+                        highlightedId === a.id
+                          ? 'bg-teal-50/80 ring-1 ring-inset ring-teal-500'
+                          : 'hover:bg-slate-50/70'
+                      }
+                    >
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-900 tabular-nums whitespace-nowrap">
                         <div>{a.appointment_date}</div>
                         <div className="text-slate-500 flex items-center gap-1 mt-0.5">

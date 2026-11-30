@@ -33,6 +33,7 @@ import { AdminAuditView, type AdminTab } from './components/AdminAuditView';
 import { StoreInventoryView } from './components/StoreInventoryView';
 import { AccountingReportsView } from './components/AccountingReportsView';
 import { HrPayrollView } from './components/HrPayrollView';
+import { GlobalSearchBar, type GlobalSearchSelection } from './components/GlobalSearchBar';
 
 interface AuthPayload {
   user?: UserContext;
@@ -72,6 +73,18 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [focusedPatient, setFocusedPatient] = useState<{ id: number; mrn?: string; ts: number } | null>(null);
+  const [focusedAppointment, setFocusedAppointment] = useState<{
+    id: number;
+    date?: string;
+    patientName?: string;
+    ts: number;
+  } | null>(null);
+  const [focusedInvoice, setFocusedInvoice] = useState<{
+    id: number;
+    invoiceNumber: string;
+    ts: number;
+  } | null>(null);
 
   const notify = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     setToast({ msg, type });
@@ -255,6 +268,29 @@ export default function App() {
     setMobileNavOpen(false);
   }
 
+  function handleGlobalSearchSelect(selection: GlobalSearchSelection) {
+    const ts = Date.now();
+    if (selection.kind === 'patient') {
+      setFocusedPatient({ id: selection.item.id, mrn: selection.item.mrn, ts });
+      handleNavigate('patients', 'patients');
+    } else if (selection.kind === 'appointment') {
+      setFocusedAppointment({
+        id: selection.item.id,
+        date: selection.item.appointment_date,
+        patientName: selection.item.patient_name,
+        ts,
+      });
+      handleNavigate('appointments');
+    } else if (selection.kind === 'invoice') {
+      setFocusedInvoice({
+        id: selection.item.id,
+        invoiceNumber: selection.item.invoice_number,
+        ts,
+      });
+      handleNavigate('billing', 'invoices');
+    }
+  }
+
   if (user.mustChangePassword) {
     return (
       <ForcePasswordChangeGate
@@ -311,6 +347,8 @@ export default function App() {
                 <span className="font-semibold text-teal-800 truncate">{breadcrumbTitle}</span>
               </div>
             </div>
+
+            <GlobalSearchBar user={user} onSelectResult={handleGlobalSearchSelect} />
 
           <div className="flex items-center gap-3 shrink-0 relative">
             <span className="hidden sm:inline text-xs text-slate-500 font-mono">
@@ -427,6 +465,7 @@ export default function App() {
                 <PatientsQueueView
                   user={user}
                   onNotify={notify}
+                  focusedPatient={focusedPatient}
                   initialSubTab={
                     activeSubView === 'register' ||
                     activeSubView === 'visits' ||
@@ -437,7 +476,13 @@ export default function App() {
                   }
                 />
               )}
-              {activeTab === 'appointments' && <AppointmentsView user={user} onNotify={notify} />}
+              {activeTab === 'appointments' && (
+                <AppointmentsView
+                  user={user}
+                  onNotify={notify}
+                  focusedAppointment={focusedAppointment}
+                />
+              )}
               {activeTab === 'clinical' && (
                 <ClinicalOpdView
                   user={user}
@@ -458,10 +503,20 @@ export default function App() {
                   user={user}
                   onNotify={notify}
                   initialTab={
-                    activeSubView === 'lab' || activeSubView === 'imaging' || activeSubView === 'pharmacy'
+                    activeSubView === 'lab' ||
+                    activeSubView === 'imaging' ||
+                    activeSubView === 'pharmacy' ||
+                    activeSubView === 'pharmacy_walkin' ||
+                    activeSubView === 'pharmacy_sales' ||
+                    activeSubView === 'pharmacy_catalog' ||
+                    activeSubView === 'pharmacy_procurement' ||
+                    activeSubView === 'pharmacy_returns' ||
+                    activeSubView === 'pharmacy_reports' ||
+                    activeSubView === 'pharmacy_settings'
                       ? activeSubView
                       : undefined
                   }
+                  onNavigate={(nextTab, nextSubView) => handleNavigate(nextTab as TabKey, nextSubView)}
                 />
               )}
               {activeTab === 'store' && <StoreInventoryView user={user} onNotify={notify} />}
@@ -470,6 +525,7 @@ export default function App() {
                 <BillingCashierView
                   user={user}
                   onNotify={notify}
+                  focusedInvoice={focusedInvoice}
                   initialSubTab={
                     activeSubView === 'payments' ||
                     activeSubView === 'deposits' ||

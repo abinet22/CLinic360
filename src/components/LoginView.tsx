@@ -88,6 +88,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
       if (res.token && res.user) {
         setAuthToken(res.token);
         onSuccess(res.user, res.dialect || 'sqlite');
+      } else {
+        setError('Unexpected login response from server. Please retry.');
       }
     } catch (err) {
       setError((err as Error).message);

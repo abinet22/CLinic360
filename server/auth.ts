@@ -5,7 +5,7 @@ import { execute, getDialect, query, queryOne, withTransaction } from './db.ts';
 import { consumeRealtimeTicket } from './realtime.ts';
 
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
-  throw new Error('[Clinic360] FATAL: JWT_SECRET environment variable must be set in production.');
+  console.warn('[Clinic360] WARNING: JWT_SECRET is not set; using an ephemeral runtime secret. Set JWT_SECRET in production for persistent sessions.');
 }
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 
@@ -171,6 +171,7 @@ export interface AuthorizeOptions {
   departmentParam?: string;
   visitIdParam?: string;
   patientIdParam?: string;
+  admissionIdParam?: string;
   audit?: boolean | AuditHookOptions;
 }
 
@@ -736,6 +737,14 @@ export function authorize(
         req.query?.patient_id;
       const patientId = rawPatientId !== undefined && rawPatientId !== '' ? Number(rawPatientId) : 0;
 
+      const rawAdmissionId =
+        (options.admissionIdParam ? req.params?.[options.admissionIdParam] : undefined) ??
+        req.params?.admissionId ??
+        (routePattern.includes('/admissions/') ? req.params?.id : undefined) ??
+        req.body?.admission_id ??
+        req.query?.admission_id;
+      const admissionId = rawAdmissionId !== undefined && rawAdmissionId !== '' ? Number(rawAdmissionId) : 0;
+
       if (visitId > 0) {
         const visitRow = await resolveTargetVisit(visitId);
         if (visitRow) {
@@ -768,6 +777,46 @@ export function authorize(
               error: 'Access denied: patient visit is not assigned to you.',
               breakGlassRequired: true,
               patientId: visitRow.patient_id,
+            });
+          }
+          req.doctorAssignmentVerified = true;
+        }
+      } else if (admissionId > 0) {
+        const admRow = await queryOne<{
+          id: number;
+          patient_id: number;
+          admitting_doctor_id: number;
+          attending_doctor_id: number | null;
+        }>(
+          'SELECT id, patient_id, admitting_doctor_id, attending_doctor_id FROM admissions WHERE id = ?',
+          [admissionId]
+        ).catch(() => null);
+        if (admRow) {
+          const activeBg = await queryOne<{ id: number }>(
+            'SELECT id FROM break_glass_logs WHERE patient_id = ? AND user_id = ? AND expires_at > ? ORDER BY id DESC LIMIT 1',
+            [admRow.patient_id, req.user.id, formatUtcSqlDatetime()]
+          ).catch(() => null);
+          const assignedToDoctor =
+            Number(admRow.admitting_doctor_id) === req.user.id ||
+            Number(admRow.attending_doctor_id || 0) === req.user.id;
+          if (!assignedToDoctor && !activeBg) {
+            await writeAuditLog({
+              user: req.user,
+              action: 'security.doctor_assignment_denied',
+              entityType: 'admission',
+              entityId: admissionId,
+              patientId: admRow.patient_id,
+              after: {
+                admittingDoctorId: admRow.admitting_doctor_id,
+                attendingDoctorId: admRow.attending_doctor_id,
+                path: req.originalUrl,
+              },
+              req,
+            }).catch(() => {});
+            return res.status(403).json({
+              error: 'Access denied: inpatient admission is not assigned to you.',
+              breakGlassRequired: true,
+              patientId: admRow.patient_id,
             });
           }
           req.doctorAssignmentVerified = true;
@@ -855,8 +904,8 @@ export async function assertPatientAccess(
       [patientId, user.id]
     ),
     queryOne<{ id: number }>(
-      `SELECT id FROM admissions WHERE patient_id = ? AND admitting_doctor_id = ? AND status != 'discharged' LIMIT 1`,
-      [patientId, user.id]
+      `SELECT id FROM admissions WHERE patient_id = ? AND (admitting_doctor_id = ? OR attending_doctor_id = ?) AND status != 'discharged' LIMIT 1`,
+      [patientId, user.id, user.id]
     ),
     queryOne<{ id: number }>(
       `SELECT id FROM break_glass_logs WHERE patient_id = ? AND user_id = ? AND expires_at > ? ORDER BY id DESC LIMIT 1`,

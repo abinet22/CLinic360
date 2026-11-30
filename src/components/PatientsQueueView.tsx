@@ -14,6 +14,7 @@ interface PatientsQueueViewProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   initialSubTab?: 'patients' | 'register' | 'visits' | 'assign_doctor' | 'queue';
+  focusedPatient?: { id: number; mrn?: string; ts: number } | null;
 }
 
 interface PatientDetailPayload {
@@ -27,7 +28,12 @@ interface PatientDetailPayload {
   accessHistory: Array<{ id: number; occurred_at: string; user_name: string; role_at_time: string; action: string }>;
 }
 
-export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({ user, onNotify, initialSubTab }) => {
+export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
+  user,
+  onNotify,
+  initialSubTab,
+  focusedPatient,
+}) => {
   const [subTab, setSubTab] = useState<'patients' | 'visits' | 'assign_doctor' | 'queue'>(
     initialSubTab && initialSubTab !== 'register' ? initialSubTab : 'patients'
   );
@@ -242,6 +248,20 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({ user, onNo
       setSubTab(initialSubTab);
     }
   }, [initialSubTab]);
+
+  useEffect(() => {
+    if (!focusedPatient) return;
+    setSubTab('patients');
+    setShowRegister(false);
+    if (focusedPatient.mrn) {
+      setLookupField('mrn');
+      setSearch(focusedPatient.mrn);
+      setDebouncedSearch(focusedPatient.mrn);
+      setPatientPage(1);
+    }
+    void openPatientDetail(focusedPatient.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedPatient?.ts]);
 
   useEffect(() => {
     if (canCreateVisit || canAssignDoctor) {

@@ -29,6 +29,7 @@ import {
   writeAuditLog,
 } from './auth.ts';
 import { broadcastClinicEvent, createRealtimeTicket, registerRealtimeClient } from './realtime.ts';
+import { computePharmacyAnalytics, createPharmacyRouter, type PharmacyRouterDeps } from './pharmacyRoutes.ts';
 
 function maskPatientRecord(p: Record<string, unknown>, user: AuthUser): Record<string, unknown> {
   const canSeeClinical = hasPermission(user, 'patient.clinical.read');
@@ -452,7 +453,7 @@ async function checkActiveClinicianLicence(userId: number): Promise<{ valid: boo
 }
 
 async function recordPaymentGateBypass(opts: {
-  visitId: number;
+  visitId: number | null;
   patientId: number;
   entityType: string;
   entityId: number;
@@ -463,7 +464,7 @@ async function recordPaymentGateBypass(opts: {
   await execute(
     `INSERT INTO payment_gate_bypasses (visit_id, patient_id, entity_type, entity_id, set_by, reason, follow_up_status)
      VALUES (?, ?, ?, ?, ?, ?, 'pending_billing')`,
-    [opts.visitId, opts.patientId, opts.entityType, opts.entityId, opts.user.id, opts.reason]
+    [opts.visitId || 0, opts.patientId, opts.entityType, opts.entityId, opts.user.id, opts.reason]
   );
   await writeAuditLog({
     user: opts.user,
@@ -500,7 +501,7 @@ async function closeVisit(opts: {
   const [openLab, openImg, openRx] = await Promise.all([
     queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM lab_orders WHERE visit_id = ? AND status IN ('ordered','collected','resulted')", [opts.visitId]),
     queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM imaging_orders WHERE visit_id = ? AND status IN ('ordered','scheduled','performed','reported_draft')", [opts.visitId]),
-    queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM prescriptions WHERE visit_id = ? AND status IN ('awaiting_stock_check','pending_payment','pending','paid_ready_to_dispense')", [opts.visitId]),
+    queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM prescriptions WHERE visit_id = ? AND status IN ('awaiting_stock_check','pending_payment','pending','paid_ready_to_dispense','partial','partially_dispensed')", [opts.visitId]),
   ]);
 
   const remaining = Number(openLab?.cnt || 0) + Number(openImg?.cnt || 0) + Number(openRx?.cnt || 0);
@@ -579,6 +580,7 @@ async function unlockPaidInvoiceGates(opts: {
   invoiceId: number;
   invoiceNumber: string;
   receiptNumber?: string;
+  paymentMethod?: string;
   userId: number;
 }) {
   const refLabel = opts.receiptNumber ? ` (${opts.receiptNumber})` : '';
@@ -615,14 +617,50 @@ async function unlockPaidInvoiceGates(opts: {
     });
   }
 
-  const rxRows = await query<{ id: number; visit_id: number }>(
-    "SELECT id, visit_id FROM prescriptions WHERE invoice_id = ? AND status IN ('pending_payment','pending')",
+  // Unlock pharmacy_sales (both Rx-based and Walk-In OTC sales)
+  const phmSales = await query<{ id: number; sale_number: string; sale_type: string; prescription_id: number | null; customer_name: string | null }>(
+    "SELECT id, sale_number, sale_type, prescription_id, customer_name FROM pharmacy_sales WHERE invoice_id = ? AND payment_status != 'cancelled'",
     [opts.invoiceId]
+  );
+  if (phmSales.length > 0) {
+    await execute(
+      `UPDATE pharmacy_sales
+       SET payment_status = 'paid',
+           dispense_status = CASE WHEN dispense_status = 'pending' THEN 'ready_to_dispense' ELSE dispense_status END,
+           paid_amount = total_amount,
+           paid_at = COALESCE(paid_at, ?),
+           cashier_id = COALESCE(cashier_id, ?),
+           receipt_number = COALESCE(?, receipt_number),
+           payment_method = COALESCE(?, payment_method)
+       WHERE invoice_id = ? AND payment_status != 'cancelled'`,
+      [nowSql(), opts.userId, opts.receiptNumber || null, opts.paymentMethod || null, opts.invoiceId]
+    );
+    for (const ps of phmSales) {
+      if (ps.sale_type === 'walk_in') {
+        await createNotification({
+          targetRole: 'PHA',
+          title: 'Walk-In Sale Paid - Ready to Dispense',
+          message: `Walk-In ${ps.sale_number} (${ps.customer_name || 'Customer'}) paid${refLabel}. Ready at counter for dispensing.`,
+          severity: 'info',
+          entityType: 'pharmacy_sale',
+          entityId: ps.id,
+        });
+      }
+    }
+  }
+
+  const rxRows = await query<{ id: number; visit_id: number }>(
+    `SELECT id, visit_id FROM prescriptions
+     WHERE (invoice_id = ? OR id IN (SELECT prescription_id FROM pharmacy_sales WHERE invoice_id = ? AND prescription_id IS NOT NULL))
+       AND status IN ('pending_payment','pending','partial','partially_dispensed')`,
+    [opts.invoiceId, opts.invoiceId]
   );
   if (rxRows.length > 0) {
     await execute(
-      "UPDATE prescriptions SET status = 'paid_ready_to_dispense' WHERE invoice_id = ? AND status IN ('pending_payment','pending')",
-      [opts.invoiceId]
+      `UPDATE prescriptions SET status = 'paid_ready_to_dispense'
+       WHERE (invoice_id = ? OR id IN (SELECT prescription_id FROM pharmacy_sales WHERE invoice_id = ? AND prescription_id IS NOT NULL))
+         AND status IN ('pending_payment','pending','partial','partially_dispensed')`,
+      [opts.invoiceId, opts.invoiceId]
     );
     await createNotification({
       targetRole: 'PHA',
@@ -792,7 +830,7 @@ router.put('/admin/settings', requireAuth, requirePermission('admin.user.manage'
 // AUTHENTICATION & NOTIFICATIONS
 // ---------------------------------------------------------------------------
 router.get('/auth/demo-accounts', async (_req, res) => {
-  if (process.env.NODE_ENV === 'production' && process.env.SEED_DEMO !== 'true') {
+  if (process.env.SEED_DEMO === 'false') {
     return res.json({ accounts: [] });
   }
   const rows = await query<{
@@ -941,7 +979,7 @@ router.post('/auth/login', async (req, res) => {
       requires2fa: true,
       challengeId,
       maskedEmail,
-      devVerificationCode: process.env.NODE_ENV === 'production' ? undefined : code,
+      devVerificationCode: process.env.SMTP_HOST && process.env.NODE_ENV === 'production' ? undefined : code,
     });
   }
 
@@ -1620,7 +1658,7 @@ router.get(
 router.get(
   '/dashboard/doctor',
   requireAuth,
-  requirePermission('visit.read', 'patient.read'),
+  requirePermission('visit.update', 'prescription.create', 'visit.reopen'),
   async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const today = await getClinicToday();
@@ -1634,7 +1672,11 @@ router.get(
       todayApptsRow,
       pendingLabsRow,
       pendingImagingRow,
+      inpatientAssignedRow,
+      signedConsultsTodayRow,
+      pendingRxRow,
       assignedQueue,
+      assignedAdmissions,
       todayAppointments,
       recentConsultations,
       pendingLabResults,
@@ -1648,9 +1690,9 @@ router.get(
              EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = p.id AND v.doctor_id = ?)
              OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.patient_id = p.id AND da.doctor_id = ? AND da.status = 'active')
              OR EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = p.id AND a.doctor_id = ? AND a.status != 'cancelled')
-             OR EXISTS (SELECT 1 FROM admissions adm WHERE adm.patient_id = p.id AND adm.admitting_doctor_id = ? AND adm.status = 'admitted')
+             OR EXISTS (SELECT 1 FROM admissions adm WHERE adm.patient_id = p.id AND (adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ?) AND adm.status IN ('ordered','admitted','discharge_ordered'))
            )`,
-        [doctorId, doctorId, doctorId, doctorId]
+        [doctorId, doctorId, doctorId, doctorId, doctorId]
       ),
       queryOne<{ cnt: number }>(
         `SELECT COUNT(DISTINCT v.id) AS cnt
@@ -1682,21 +1724,42 @@ router.get(
       queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt
          FROM lab_orders lo
-         INNER JOIN visits v ON v.id = lo.visit_id
+         LEFT JOIN visits v ON v.id = lo.visit_id
+         LEFT JOIN admissions adm ON adm.id = lo.admission_id
          WHERE lo.status IN ('ordered','collected','resulted')
-           AND (v.doctor_id = ? OR lo.ordered_by = ?)`,
-        [doctorId, doctorId]
+           AND (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR lo.ordered_by = ?)`,
+        [doctorId, doctorId, doctorId, doctorId]
       ),
       queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt
          FROM imaging_orders io
-         INNER JOIN visits v ON v.id = io.visit_id
+         LEFT JOIN visits v ON v.id = io.visit_id
+         LEFT JOIN admissions adm ON adm.id = io.admission_id
          WHERE io.status IN ('ordered','scheduled','performed','reported_draft')
-           AND (v.doctor_id = ? OR io.ordered_by = ?)`,
+           AND (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR io.ordered_by = ?)`,
+        [doctorId, doctorId, doctorId, doctorId]
+      ),
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM admissions adm
+         WHERE adm.status IN ('ordered','admitted','discharge_ordered','cleared')
+           AND (adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ?)`,
         [doctorId, doctorId]
       ),
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM visits v
+         WHERE v.doctor_id = ? AND v.note_status = 'signed' AND substr(COALESCE(v.signed_at, v.updated_at), 1, 10) = ?`,
+        [doctorId, today]
+      ),
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM prescriptions pr
+         WHERE pr.doctor_id = ? AND pr.status IN ('awaiting_stock_check','pending_payment','paid_ready_to_dispense','partial')`,
+        [doctorId]
+      ),
       query(
-        `SELECT v.id AS visit_id, v.visit_number, v.triage_priority, v.workflow_stage, v.chief_complaint, v.status, v.created_at,
+        `SELECT v.id AS visit_id, v.visit_number, v.triage_priority, v.workflow_stage, v.chief_complaint, v.status, v.note_status, v.created_at,
                 p.id AS patient_id, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth,
                 q.ticket_number, q.status AS queue_status,
                 (SELECT vt.bp_systolic FROM vitals vt WHERE vt.visit_id = v.id ORDER BY vt.id DESC LIMIT 1) AS bp_systolic,
@@ -1713,6 +1776,29 @@ router.get(
          LIMIT 15`,
         [doctorId, doctorId]
       ),
+      query<Record<string, unknown>>(
+        `SELECT a.id AS id, a.id AS admission_id, a.admission_number, a.patient_id, a.visit_id, a.ward_id, a.bed_id,
+                a.admission_diagnosis, a.acuity_level, a.status, a.admitted_at,
+                p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.allergies,
+                w.name AS ward_name, b.room_number, b.bed_number, b.status AS bed_status,
+                u_att.full_name AS attending_doctor_name,
+                (SELECT vt.bp_systolic FROM vitals vt WHERE vt.admission_id = a.id ORDER BY vt.id DESC LIMIT 1) AS latest_bp_systolic,
+                (SELECT vt.bp_diastolic FROM vitals vt WHERE vt.admission_id = a.id ORDER BY vt.id DESC LIMIT 1) AS latest_bp_diastolic,
+                (SELECT vt.temperature FROM vitals vt WHERE vt.admission_id = a.id ORDER BY vt.id DESC LIMIT 1) AS latest_temperature,
+                (SELECT vt.spo2 FROM vitals vt WHERE vt.admission_id = a.id ORDER BY vt.id DESC LIMIT 1) AS latest_spo2,
+                (SELECT vt.early_warning_flag FROM vitals vt WHERE vt.admission_id = a.id ORDER BY vt.id DESC LIMIT 1) AS latest_early_warning,
+                (SELECT wr.created_at FROM ward_rounds wr WHERE wr.admission_id = a.id ORDER BY wr.id DESC LIMIT 1) AS last_round_at
+         FROM admissions a
+         INNER JOIN patients p ON p.id = a.patient_id
+         INNER JOIN wards w ON w.id = a.ward_id
+         LEFT JOIN beds b ON b.id = a.bed_id
+         LEFT JOIN users u_att ON u_att.id = COALESCE(a.attending_doctor_id, a.admitting_doctor_id)
+         WHERE a.status IN ('ordered','admitted','discharge_ordered','cleared')
+           AND (a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)
+         ORDER BY CASE a.acuity_level WHEN 'critical' THEN 1 WHEN 'guarded' THEN 2 ELSE 3 END, a.id DESC
+         LIMIT 15`,
+        [doctorId, doctorId]
+      ),
       query(
         `SELECT a.id, a.appointment_date, a.start_time, a.end_time, a.visit_type, a.status, a.reason,
                 p.id AS patient_id, p.mrn, p.first_name, p.last_name
@@ -1724,7 +1810,7 @@ router.get(
         [doctorId, today]
       ),
       query(
-        `SELECT v.id, v.visit_number, v.diagnosis_code, v.diagnosis_text, v.status, v.workflow_stage, v.updated_at,
+        `SELECT v.id, v.visit_number, v.diagnosis_code, v.diagnosis_text, v.status, v.note_status, v.workflow_stage, v.updated_at,
                 p.mrn, p.first_name, p.last_name
          FROM visits v
          INNER JOIN patients p ON p.id = v.patient_id
@@ -1734,34 +1820,42 @@ router.get(
         [doctorId]
       ),
       query(
-        `SELECT lo.id, lo.visit_id, lo.status, lo.abnormal_flag, lo.result_value, lo.verified_at, lo.created_at,
+        `SELECT lo.id, lo.visit_id, lo.admission_id, lo.urgency, lo.status, lo.abnormal_flag, lo.result_value, lo.verified_at, lo.created_at,
                 lt.code AS test_code, lt.name AS test_name, lt.unit,
                 p.mrn, p.first_name, p.last_name
          FROM lab_orders lo
          INNER JOIN lab_tests lt ON lt.id = lo.test_id
-         INNER JOIN visits v ON v.id = lo.visit_id
+         LEFT JOIN visits v ON v.id = lo.visit_id
+         LEFT JOIN admissions adm ON adm.id = lo.admission_id
          INNER JOIN patients p ON p.id = lo.patient_id
-         WHERE (v.doctor_id = ? OR lo.ordered_by = ?)
+         WHERE (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR lo.ordered_by = ?)
            AND lo.status IN ('ordered','collected','resulted','verified')
          ORDER BY CASE WHEN lo.status = 'verified' THEN 0 ELSE 1 END, lo.id DESC
          LIMIT 10`,
-        [doctorId, doctorId]
+        [doctorId, doctorId, doctorId, doctorId]
       ),
       query(
-        `SELECT io.id, io.visit_id, io.status, io.impression, io.finalised_at, io.created_at,
+        `SELECT io.id, io.visit_id, io.admission_id, io.urgency, io.status, io.impression, io.finalised_at, io.created_at,
                 ic.code AS exam_code, ic.name AS exam_name, ic.modality,
                 p.mrn, p.first_name, p.last_name
          FROM imaging_orders io
          INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id
-         INNER JOIN visits v ON v.id = io.visit_id
+         LEFT JOIN visits v ON v.id = io.visit_id
+         LEFT JOIN admissions adm ON adm.id = io.admission_id
          INNER JOIN patients p ON p.id = io.patient_id
-         WHERE (v.doctor_id = ? OR io.ordered_by = ?)
+         WHERE (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR io.ordered_by = ?)
            AND io.status IN ('ordered','scheduled','performed','reported_draft','reported_final')
          ORDER BY CASE WHEN io.status = 'reported_final' THEN 0 ELSE 1 END, io.id DESC
          LIMIT 10`,
-        [doctorId, doctorId]
+        [doctorId, doctorId, doctorId, doctorId]
       ),
     ]);
+
+    const nowMs = Date.now();
+    for (const adm of assignedAdmissions) {
+      const startMs = new Date(String(adm.admitted_at)).getTime();
+      adm.days_stayed = Math.max(1, Math.ceil((nowMs - startMs) / 86400000));
+    }
 
     res.json({
       doctorScoped: true,
@@ -1773,8 +1867,12 @@ router.get(
         todayAppointments: Number(todayApptsRow?.cnt || 0),
         pendingLabs: Number(pendingLabsRow?.cnt || 0),
         pendingImaging: Number(pendingImagingRow?.cnt || 0),
+        inpatientAssigned: Number(inpatientAssignedRow?.cnt || 0),
+        signedConsultsToday: Number(signedConsultsTodayRow?.cnt || 0),
+        pendingPrescriptions: Number(pendingRxRow?.cnt || 0),
       },
       assignedQueue,
+      assignedAdmissions,
       todayAppointments,
       recentConsultations,
       pendingLabResults,
@@ -1992,36 +2090,50 @@ router.get(
         [today]
       ),
       query(
-        `SELECT method, COUNT(*) AS tx_count, COALESCE(SUM(amount), 0) AS total_amount
+        `SELECT payment_method AS method, COUNT(*) AS tx_count, COALESCE(SUM(amount), 0) AS total_amount
          FROM payments
          WHERE status = 'completed' AND substr(created_at, 1, 10) = ?
-         GROUP BY method
+         GROUP BY payment_method
          ORDER BY total_amount DESC`,
         [today]
       ),
       queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM payment_gate_bypasses WHERE follow_up_status = 'pending_billing'"
       ),
-      query(
+      query<Record<string, unknown>>(
         `SELECT i.id, i.invoice_number, i.patient_id, i.visit_id, i.total_amount, i.paid_amount,
-                (i.total_amount - i.paid_amount) AS balance_due, i.payer_type, i.status, i.created_at,
+                (i.total_amount - i.paid_amount) AS balance_due, i.payer_type, i.source_type, i.customer_name, i.status, i.created_at,
                 p.mrn, p.first_name, p.last_name
          FROM invoices i
-         INNER JOIN patients p ON p.id = i.patient_id
+         LEFT JOIN patients p ON p.id = i.patient_id
          WHERE i.status IN ('unpaid','partial')
          ORDER BY i.id DESC
          LIMIT 12`
       ),
-      query(
-        `SELECT pm.id, pm.receipt_number, pm.amount, pm.method, pm.reference_no, pm.status, pm.created_at,
-                i.invoice_number, p.mrn, p.first_name, p.last_name
+      query<Record<string, unknown>>(
+        `SELECT pm.id, r.receipt_number, pm.amount, pm.payment_method AS method, pm.reference_number AS reference_no, pm.status, pm.created_at,
+                i.invoice_number, i.customer_name, p.mrn, p.first_name, p.last_name
          FROM payments pm
          INNER JOIN invoices i ON i.id = pm.invoice_id
-         INNER JOIN patients p ON p.id = pm.patient_id
+         LEFT JOIN receipts r ON r.payment_id = pm.id
+         LEFT JOIN patients p ON p.id = pm.patient_id
          ORDER BY pm.id DESC
          LIMIT 10`
       ),
     ]);
+
+    const normalizedUnpaid = recentUnpaidInvoices.map((inv) => ({
+      ...inv,
+      mrn: inv.mrn || 'WALK-IN',
+      first_name: inv.first_name || inv.customer_name || 'Walk-In',
+      last_name: inv.first_name ? inv.last_name : '',
+    }));
+    const normalizedReceipts = recentReceipts.map((rc) => ({
+      ...rc,
+      mrn: rc.mrn || 'WALK-IN',
+      first_name: rc.first_name || rc.customer_name || 'Walk-In',
+      last_name: rc.first_name ? rc.last_name : '',
+    }));
 
     res.json({
       openShift: openShift || null,
@@ -2035,8 +2147,8 @@ router.get(
         shiftExpectedCash: Number(Number((openShift as { expected_cash?: number } | null)?.expected_cash || 0).toFixed(2)),
       },
       todayPaymentsByMethod,
-      recentUnpaidInvoices,
-      recentReceipts,
+      recentUnpaidInvoices: normalizedUnpaid,
+      recentReceipts: normalizedReceipts,
     });
   }
 );
@@ -2175,87 +2287,32 @@ router.get(
   }
 );
 
+const pharmacyDeps: PharmacyRouterDeps = {
+  getClinicSettings,
+  getClinicToday,
+  syncMedicineFromBatches,
+  findAllergyConflicts,
+  canBypassPaymentGate,
+  recordPaymentGateBypass,
+  closeVisit,
+  createNotification,
+  postInvoiceAccrualJE,
+  hasInvoiceAccrualJE,
+  buildPerLineRevenueLines,
+  postJournalEntry,
+};
+
 router.get(
   '/dashboard/pharmacy',
   requireAuth,
-  requirePermission('pharmacy.prescription.read', 'pharmacy.dispense'),
-  async (_req: AuthRequest, res: Response) => {
-    const today = await getClinicToday();
-    const thirtyDaysAhead = new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10);
-
-    const [
-      readyDispenseRow,
-      pendingPaymentRow,
-      dispensedTodayRow,
-      lowStockRow,
-      expiringBatchesRow,
-      pendingReqRow,
-      dispenseQueue,
-      lowStockMedicines,
-      expiringBatches,
-    ] = await Promise.all([
-      queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM prescriptions WHERE status IN ('paid_ready_to_dispense','awaiting_stock_check','pending')"
-      ),
-      queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM prescriptions WHERE status = 'pending_payment'"),
-      queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM prescriptions WHERE status = 'dispensed' AND substr(COALESCE(dispensed_at, created_at), 1, 10) = ?",
-        [today]
-      ),
-      queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM medicines WHERE stock_qty <= reorder_level'),
-      queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM stock_batches WHERE qty_on_hand > 0 AND status = 'active' AND expiry_date <= ?",
-        [thirtyDaysAhead]
-      ),
-      queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM stock_requisitions WHERE status IN ('pending','approved')").catch(
-        () => ({ cnt: 0 })
-      ),
-      query(
-        `SELECT pr.id, pr.visit_id, pr.patient_id, pr.status, pr.notes, pr.created_at,
-                p.mrn, p.first_name, p.last_name,
-                u.full_name AS doctor_name,
-                i.invoice_number, i.status AS invoice_status,
-                (SELECT COUNT(*) FROM prescription_items pi WHERE pi.prescription_id = pr.id) AS item_count
-         FROM prescriptions pr
-         INNER JOIN patients p ON p.id = pr.patient_id
-         LEFT JOIN users u ON u.id = pr.doctor_id
-         LEFT JOIN invoices i ON i.id = pr.invoice_id
-         WHERE pr.status IN ('paid_ready_to_dispense','awaiting_stock_check','pending_payment','pending')
-         ORDER BY CASE WHEN pr.status = 'paid_ready_to_dispense' THEN 0 ELSE 1 END, pr.id ASC
-         LIMIT 15`
-      ),
-      query(
-        `SELECT id, code, generic_name, strength, form, stock_qty, reorder_level, expiry_date
-         FROM medicines
-         WHERE stock_qty <= reorder_level
-         ORDER BY stock_qty ASC, generic_name ASC
-         LIMIT 10`
-      ),
-      query(
-        `SELECT sb.id, sb.batch_number, sb.location, sb.expiry_date, sb.qty_on_hand,
-                si.code AS item_code, si.name AS item_name, si.unit
-         FROM stock_batches sb
-         INNER JOIN store_items si ON si.id = sb.item_id
-         WHERE sb.qty_on_hand > 0 AND sb.status = 'active' AND sb.expiry_date <= ?
-         ORDER BY sb.expiry_date ASC
-         LIMIT 10`,
-        [thirtyDaysAhead]
-      ),
-    ]);
-
-    res.json({
-      metrics: {
-        readyToDispense: Number(readyDispenseRow?.cnt || 0),
-        pendingPayment: Number(pendingPaymentRow?.cnt || 0),
-        dispensedToday: Number(dispensedTodayRow?.cnt || 0),
-        lowStockCount: Number(lowStockRow?.cnt || 0),
-        expiringBatchesCount: Number(expiringBatchesRow?.cnt || 0),
-        pendingRequisitions: Number(pendingReqRow?.cnt || 0),
-      },
-      dispenseQueue,
-      lowStockMedicines,
-      expiringBatches,
+  requirePermission('pharmacy.prescription.read', 'pharmacy.dispense', 'pharmacy.report.view'),
+  async (req: AuthRequest, res: Response) => {
+    const analytics = await computePharmacyAnalytics(pharmacyDeps, {
+      preset: req.query.preset ? String(req.query.preset) : 'this_month',
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
     });
+    res.json(analytics);
   }
 );
 
@@ -2359,8 +2416,58 @@ router.get('/catalog/imaging', requireAuth, async (_req, res) => {
   res.json({ imagingCatalog });
 });
 
-router.get('/catalog/medicines', requireAuth, async (_req, res) => {
-  const medicines = await query('SELECT * FROM medicines ORDER BY generic_name');
+router.get('/catalog/medicines', requireAuth, async (req: AuthRequest, res: Response) => {
+  const qRaw = req.query.q ? String(req.query.q).trim() : '';
+  const activeOnly = req.query.active_only === '1' || req.query.active_only === 'true';
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (activeOnly) {
+    clauses.push("(m.active = 1 AND COALESCE(m.status, 'active') = 'active')");
+  }
+  if (qRaw) {
+    const like = `%${qRaw}%`;
+    clauses.push('(m.generic_name LIKE ? OR m.medicine_name LIKE ? OR m.brand_name LIKE ? OR m.code LIKE ? OR m.strength LIKE ? OR m.form LIKE ? OR m.barcode LIKE ?)');
+    params.push(like, like, like, like, like, like, like);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const today = await getClinicToday();
+  const medicines = await query<Record<string, unknown>>(
+    `SELECT m.*,
+            COALESCE(
+              (SELECT SUM(sb.qty_on_hand)
+               FROM store_items si
+               INNER JOIN stock_batches sb ON sb.item_id = si.id
+               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0 AND sb.expiry_date >= ?),
+              m.stock_qty
+            ) AS dispensary_stock_qty
+     FROM medicines m
+     ${whereSql}
+     ORDER BY m.generic_name ASC, m.strength ASC`,
+    [today, ...params]
+  );
+  res.json({ medicines });
+});
+
+router.get('/medicines/search', requireAuth, async (req: AuthRequest, res: Response) => {
+  const qRaw = req.query.q ? String(req.query.q).trim() : '';
+  const today = await getClinicToday();
+  const like = `%${qRaw}%`;
+  const medicines = await query<Record<string, unknown>>(
+    `SELECT m.*,
+            COALESCE(
+              (SELECT SUM(sb.qty_on_hand)
+               FROM store_items si
+               INNER JOIN stock_batches sb ON sb.item_id = si.id
+               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0 AND sb.expiry_date >= ?),
+              m.stock_qty
+            ) AS dispensary_stock_qty
+     FROM medicines m
+     WHERE m.active = 1 AND COALESCE(m.status, 'active') = 'active'
+       ${qRaw ? 'AND (m.generic_name LIKE ? OR m.medicine_name LIKE ? OR m.brand_name LIKE ? OR m.code LIKE ? OR m.strength LIKE ? OR m.form LIKE ?)' : ''}
+     ORDER BY m.generic_name ASC, m.strength ASC
+     LIMIT 60`,
+    qRaw ? [today, like, like, like, like, like, like] : [today]
+  );
   res.json({ medicines });
 });
 
@@ -2392,6 +2499,289 @@ router.get('/doctors/activity', requireAuth, requirePermission('audit.read', 'fi
     [today]
   );
   res.json({ doctors });
+});
+
+function escapeSqlLike(input: string): string {
+  return input.replace(/[!%_]/g, '!$&');
+}
+
+// ---------------------------------------------------------------------------
+// GLOBAL HEADER SEARCH (RBAC & DOCTOR-ASSIGNMENT SCOPED)
+// ---------------------------------------------------------------------------
+router.get('/search', requireAuth, async (req: AuthRequest, res: Response) => {
+  const canReadPatients = hasPermission(req.user!, 'patient.read');
+  const canReadAppointments = hasPermission(req.user!, 'appointment.read');
+  const canReadInvoices = hasPermission(req.user!, 'billing.invoice.read');
+
+  if (!canReadPatients && !canReadAppointments && !canReadInvoices) {
+    return res.status(403).json({ error: 'Insufficient permissions to search clinic records.' });
+  }
+
+  const rawQuery = String(req.query.q ?? '').trim().slice(0, 80);
+  const textQuery = rawQuery.startsWith('#') ? rawQuery.slice(1).trim() : rawQuery;
+  const exactNumericId = /^\d{1,10}$/.test(textQuery) ? Number(textQuery) : null;
+  const limitPerType = Math.min(10, Math.max(1, Number(req.query.limit || 6)));
+
+  const permissions = {
+    patients: canReadPatients,
+    appointments: canReadAppointments,
+    invoices: canReadInvoices,
+  };
+
+  if (!textQuery || (textQuery.length < 2 && exactNumericId === null)) {
+    return res.json({
+      query: rawQuery,
+      permissions,
+      patients: [],
+      appointments: [],
+      invoices: [],
+    });
+  }
+
+  const tokens = textQuery.split(/\s+/).filter(Boolean).slice(0, 4);
+  const doctorScoped = isDoctorOnly(req.user!);
+  const nowStr = formatUtcSqlDatetime();
+
+  const patientPromise = canReadPatients
+    ? (async () => {
+        let whereSql = " WHERE p.status = 'active'";
+        const params: unknown[] = [];
+
+        if (doctorScoped) {
+          whereSql += ` AND (
+            EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = p.id AND v.doctor_id = ?)
+            OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.patient_id = p.id AND da.doctor_id = ? AND da.status = 'active')
+            OR EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = p.id AND a.doctor_id = ? AND a.status != 'cancelled')
+            OR EXISTS (SELECT 1 FROM admissions adm WHERE adm.patient_id = p.id AND (adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ?) AND adm.status != 'discharged')
+            OR EXISTS (SELECT 1 FROM break_glass_logs bg WHERE bg.patient_id = p.id AND bg.user_id = ? AND bg.expires_at > ?)
+          )`;
+          params.push(req.user!.id, req.user!.id, req.user!.id, req.user!.id, req.user!.id, req.user!.id, nowStr);
+        }
+
+        for (const tok of tokens) {
+          const like = `%${escapeSqlLike(tok)}%`;
+          const cleanPhone = tok.replace(/[\s\-+()]/g, '');
+          const likePhone = `%${escapeSqlLike(cleanPhone || tok)}%`;
+          const tokId = /^\d{1,10}$/.test(tok) ? Number(tok) : null;
+          if (tokId !== null) {
+            whereSql +=
+              " AND (p.id = ? OR LOWER(p.mrn) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.first_name) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.last_name) LIKE LOWER(?) ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(tokId, like, like, like, likePhone);
+          } else {
+            whereSql +=
+              " AND (LOWER(p.mrn) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.first_name) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.last_name) LIKE LOWER(?) ESCAPE '!' OR COALESCE(p.phone, '') LIKE ? ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(like, like, like, like, likePhone);
+          }
+        }
+
+        const orderSql =
+          exactNumericId !== null ? ' ORDER BY CASE WHEN p.id = ? THEN 0 ELSE 1 END, p.id DESC' : ' ORDER BY p.id DESC';
+        if (exactNumericId !== null) params.push(exactNumericId);
+        params.push(limitPerType);
+
+        const rows = await query<{
+          id: number;
+          mrn: string;
+          first_name: string;
+          last_name: string;
+          phone: string;
+          sex: string;
+          patient_type: string;
+          status: string;
+        }>(
+          `SELECT p.id, p.mrn, p.first_name, p.last_name, p.phone, p.sex, p.patient_type, p.status
+           FROM patients p${whereSql}${orderSql} LIMIT ?`,
+          params
+        );
+        return rows.map((r) => ({
+          id: r.id,
+          mrn: r.mrn,
+          full_name: `${r.first_name} ${r.last_name}`.trim(),
+          phone: r.phone,
+          sex: r.sex,
+          patient_type: r.patient_type,
+          status: r.status,
+        }));
+      })()
+    : Promise.resolve([]);
+
+  const appointmentPromise = canReadAppointments
+    ? (async () => {
+        let whereSql = ' WHERE 1=1';
+        const params: unknown[] = [];
+
+        if (doctorScoped) {
+          whereSql += ' AND a.doctor_id = ?';
+          params.push(req.user!.id);
+        }
+
+        for (const tok of tokens) {
+          const like = `%${escapeSqlLike(tok)}%`;
+          const cleanPhone = tok.replace(/[\s\-+()]/g, '');
+          const likePhone = `%${escapeSqlLike(cleanPhone || tok)}%`;
+          const tokId = /^\d{1,10}$/.test(tok) ? Number(tok) : null;
+          if (tokId !== null) {
+            whereSql +=
+              " AND (a.id = ? OR p.id = ? OR LOWER(p.mrn) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.first_name) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.last_name) LIKE LOWER(?) ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(tokId, tokId, like, like, like, likePhone);
+          } else {
+            whereSql +=
+              " AND (LOWER(p.mrn) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.first_name) LIKE LOWER(?) ESCAPE '!' OR LOWER(p.last_name) LIKE LOWER(?) ESCAPE '!' OR LOWER(u.full_name) LIKE LOWER(?) ESCAPE '!' OR COALESCE(p.phone, '') LIKE ? ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(like, like, like, like, like, likePhone);
+          }
+        }
+
+        const orderSql =
+          exactNumericId !== null
+            ? ' ORDER BY CASE WHEN a.id = ? THEN 0 ELSE 1 END, a.appointment_date DESC, a.start_time DESC'
+            : ' ORDER BY a.appointment_date DESC, a.start_time DESC';
+        if (exactNumericId !== null) params.push(exactNumericId);
+        params.push(limitPerType);
+
+        const rows = await query<{
+          id: number;
+          patient_id: number;
+          mrn: string;
+          first_name: string;
+          last_name: string;
+          phone: string;
+          doctor_name: string;
+          appointment_date: string;
+          start_time: string;
+          end_time: string;
+          visit_type: string;
+          status: string;
+        }>(
+          `SELECT a.id, a.patient_id, p.mrn, p.first_name, p.last_name, p.phone,
+                  u.full_name AS doctor_name, a.appointment_date, a.start_time, a.end_time, a.visit_type, a.status
+           FROM appointments a
+           INNER JOIN patients p ON p.id = a.patient_id
+           INNER JOIN users u ON u.id = a.doctor_id${whereSql}${orderSql} LIMIT ?`,
+          params
+        );
+        return rows.map((r) => ({
+          id: r.id,
+          patient_id: r.patient_id,
+          mrn: r.mrn,
+          patient_name: `${r.first_name} ${r.last_name}`.trim(),
+          phone: r.phone,
+          doctor_name: r.doctor_name,
+          appointment_date: r.appointment_date,
+          start_time: r.start_time,
+          end_time: r.end_time,
+          visit_type: r.visit_type,
+          status: r.status,
+        }));
+      })()
+    : Promise.resolve([]);
+
+  const invoicePromise = canReadInvoices
+    ? (async () => {
+        let whereSql = ' WHERE 1=1';
+        const params: unknown[] = [];
+
+        if (doctorScoped) {
+          whereSql += ` AND (
+            i.created_by = ?
+            OR (
+              i.patient_id IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = i.patient_id AND v.doctor_id = ?)
+                OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.patient_id = i.patient_id AND da.doctor_id = ? AND da.status = 'active')
+                OR EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = i.patient_id AND a.doctor_id = ? AND a.status != 'cancelled')
+                OR EXISTS (SELECT 1 FROM admissions adm WHERE adm.patient_id = i.patient_id AND (adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ?) AND adm.status != 'discharged')
+                OR EXISTS (SELECT 1 FROM break_glass_logs bg WHERE bg.patient_id = i.patient_id AND bg.user_id = ? AND bg.expires_at > ?)
+              )
+            )
+          )`;
+          params.push(
+            req.user!.id,
+            req.user!.id,
+            req.user!.id,
+            req.user!.id,
+            req.user!.id,
+            req.user!.id,
+            req.user!.id,
+            nowStr
+          );
+        }
+
+        for (const tok of tokens) {
+          const like = `%${escapeSqlLike(tok)}%`;
+          const cleanPhone = tok.replace(/[\s\-+()]/g, '');
+          const likePhone = `%${escapeSqlLike(cleanPhone || tok)}%`;
+          const tokId = /^\d{1,10}$/.test(tok) ? Number(tok) : null;
+          if (tokId !== null) {
+            whereSql +=
+              " AND (i.id = ? OR i.patient_id = ? OR LOWER(i.invoice_number) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(p.mrn, '')) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(i.customer_name, '')) LIKE LOWER(?) ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, i.customer_phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(tokId, tokId, like, like, like, likePhone);
+          } else {
+            whereSql +=
+              " AND (LOWER(i.invoice_number) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(p.mrn, '')) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(p.first_name, '')) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(p.last_name, '')) LIKE LOWER(?) ESCAPE '!' OR LOWER(COALESCE(i.customer_name, '')) LIKE LOWER(?) ESCAPE '!' OR COALESCE(p.phone, i.customer_phone, '') LIKE ? ESCAPE '!' OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(p.phone, i.customer_phone, ''), '-', ''), ' ', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!')";
+            params.push(like, like, like, like, like, like, likePhone);
+          }
+        }
+
+        const orderSql =
+          exactNumericId !== null ? ' ORDER BY CASE WHEN i.id = ? THEN 0 ELSE 1 END, i.id DESC' : ' ORDER BY i.id DESC';
+        if (exactNumericId !== null) params.push(exactNumericId);
+        params.push(limitPerType);
+
+        const rows = await query<{
+          id: number;
+          invoice_number: string;
+          patient_id: number | null;
+          mrn: string | null;
+          first_name: string | null;
+          last_name: string | null;
+          customer_name: string | null;
+          phone: string | null;
+          customer_phone: string | null;
+          total_amount: number;
+          paid_amount: number;
+          status: string;
+          payer_type: string;
+          created_at: string;
+        }>(
+          `SELECT i.id, i.invoice_number, i.patient_id, p.mrn, p.first_name, p.last_name,
+                  i.customer_name, p.phone, i.customer_phone, i.total_amount, i.paid_amount,
+                  i.status, i.payer_type, i.created_at
+           FROM invoices i
+           LEFT JOIN patients p ON p.id = i.patient_id${whereSql}${orderSql} LIMIT ?`,
+          params
+        );
+        return rows.map((r) => {
+          const total = Number(r.total_amount || 0);
+          const paid = Number(r.paid_amount || 0);
+          return {
+            id: r.id,
+            invoice_number: r.invoice_number,
+            patient_id: r.patient_id,
+            mrn: r.mrn || 'WALK-IN',
+            patient_name: r.first_name
+              ? `${r.first_name} ${r.last_name || ''}`.trim()
+              : r.customer_name || 'Walk-In Customer',
+            phone: r.phone || r.customer_phone || null,
+            total_amount: total,
+            paid_amount: paid,
+            balance_due: Math.max(0, Number((total - paid).toFixed(2))),
+            status: r.status,
+            payer_type: r.payer_type,
+            created_at: r.created_at,
+          };
+        });
+      })()
+    : Promise.resolve([]);
+
+  const [patients, appointments, invoices] = await Promise.all([patientPromise, appointmentPromise, invoicePromise]);
+
+  res.json({
+    query: rawQuery,
+    permissions,
+    isDoctorScoped: doctorScoped,
+    patients,
+    appointments,
+    invoices,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2690,6 +3080,171 @@ router.get(
     accessHistory,
   });
 });
+
+router.get(
+  '/patients/:id/clinical-snapshot',
+  requireAuth,
+  authorize(['patient.clinical.read', 'visit.read'], {
+    checkDoctorAssignment: true,
+    patientIdParam: 'id',
+    audit: { action: 'patient.snapshot.read', entityType: 'patient', entityIdParam: 'id', patientIdParam: 'id', dedupeIfAudited: true },
+  }),
+  async (req: AuthRequest, res: Response) => {
+    const patientId = Number(req.params.id);
+    const patient = await queryOne<Record<string, unknown>>(
+      'SELECT id, mrn, first_name, last_name, sex, date_of_birth, phone, blood_group, allergies, chronic_conditions, patient_type, payer_name, status FROM patients WHERE id = ?',
+      [patientId]
+    );
+    if (!patient) return res.status(404).json({ error: 'Patient not found' });
+
+    const access = await assertPatientAccess(req.user!, patientId);
+    if (!access.allowed) {
+      return res.status(403).json({
+        error: access.reason || 'Break-Glass authorization required to view unassigned patient snapshot.',
+        breakGlassRequired: true,
+        patientId,
+      });
+    }
+
+    const [
+      vitalsHistory,
+      recentVisits,
+      admissions,
+      activeMedOrders,
+      prescriptions,
+      labResults,
+      imagingResults,
+      diagnoses,
+      referrals,
+    ] = await Promise.all([
+      query(
+        `SELECT v.*, u.full_name AS recorded_by_name
+         FROM vitals v
+         LEFT JOIN users u ON u.id = v.recorded_by
+         WHERE v.patient_id = ?
+         ORDER BY v.id DESC LIMIT 12`,
+        [patientId]
+      ),
+      query(
+        `SELECT v.id, v.visit_number, v.visit_type, v.specialty, v.triage_priority, v.chief_complaint,
+                v.diagnosis_code, v.diagnosis_text, v.treatment_plan, v.follow_up_date, v.status, v.note_status,
+                v.signed_at, v.created_at, u.full_name AS doctor_name
+         FROM visits v
+         LEFT JOIN users u ON u.id = v.doctor_id
+         WHERE v.patient_id = ?
+         ORDER BY v.id DESC LIMIT 10`,
+        [patientId]
+      ),
+      query(
+        `SELECT a.id, a.admission_number, a.admission_diagnosis, a.acuity_level, a.status, a.admitted_at, a.discharged_at,
+                a.discharge_summary, a.discharge_condition, w.name AS ward_name, b.room_number, b.bed_number,
+                COALESCE(u_att.full_name, u_adm.full_name) AS doctor_name
+         FROM admissions a
+         INNER JOIN wards w ON w.id = a.ward_id
+         LEFT JOIN beds b ON b.id = a.bed_id
+         LEFT JOIN users u_adm ON u_adm.id = a.admitting_doctor_id
+         LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+         WHERE a.patient_id = ?
+         ORDER BY a.id DESC LIMIT 8`,
+        [patientId]
+      ),
+      query(
+        `SELECT mo.*, adm.admission_number, w.name AS ward_name, b.bed_number, u.full_name AS ordered_by_name
+         FROM medication_orders mo
+         INNER JOIN admissions adm ON adm.id = mo.admission_id
+         INNER JOIN wards w ON w.id = adm.ward_id
+         LEFT JOIN beds b ON b.id = adm.bed_id
+         LEFT JOIN users u ON u.id = mo.ordered_by
+         WHERE mo.patient_id = ? AND mo.status = 'active' AND adm.status IN ('ordered','admitted','discharge_ordered')
+         ORDER BY mo.id DESC`,
+        [patientId]
+      ),
+      query<Record<string, unknown>>(
+        `SELECT pr.*, COALESCE(pr.prescription_type, 'OUTPATIENT') AS prescription_type,
+                u.full_name AS doctor_name, adm.admission_number, w.name AS ward_name, b.bed_number
+         FROM prescriptions pr
+         LEFT JOIN users u ON u.id = pr.doctor_id
+         LEFT JOIN admissions adm ON adm.id = pr.admission_id
+         LEFT JOIN wards w ON w.id = adm.ward_id
+         LEFT JOIN beds b ON b.id = COALESCE(pr.bed_id, adm.bed_id)
+         WHERE pr.patient_id = ?
+         ORDER BY pr.id DESC LIMIT 15`,
+        [patientId]
+      ),
+      query(
+        `SELECT lo.id, lo.visit_id, lo.admission_id, lo.urgency, lo.status, lo.result_value, lo.abnormal_flag,
+                lo.result_notes, lo.verified_at, lo.critical_ack_at, lo.created_at,
+                lt.code AS test_code, lt.name AS test_name, lt.unit, lt.reference_range
+         FROM lab_orders lo
+         INNER JOIN lab_tests lt ON lt.id = lo.test_id
+         WHERE lo.patient_id = ?
+         ORDER BY lo.id DESC LIMIT 15`,
+        [patientId]
+      ),
+      query(
+        `SELECT io.id, io.visit_id, io.admission_id, io.urgency, io.status, io.findings, io.impression, io.addendum,
+                io.finalised_at, io.created_at, ic.code AS exam_code, ic.name AS exam_name, ic.modality
+         FROM imaging_orders io
+         INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id
+         WHERE io.patient_id = ?
+         ORDER BY io.id DESC LIMIT 15`,
+        [patientId]
+      ),
+      query(
+        `SELECT cd.*, u.full_name AS recorded_by_name
+         FROM clinical_diagnoses cd
+         LEFT JOIN users u ON u.id = cd.recorded_by
+         WHERE cd.patient_id = ?
+         ORDER BY cd.id DESC LIMIT 20`,
+        [patientId]
+      ),
+      query(
+        `SELECT cr.*, u.full_name AS ordered_by_name
+         FROM clinical_referrals cr
+         LEFT JOIN users u ON u.id = cr.ordered_by
+         WHERE cr.patient_id = ?
+         ORDER BY cr.id DESC LIMIT 15`,
+        [patientId]
+      ),
+    ]);
+
+    if (prescriptions.length > 0) {
+      const rxIds = prescriptions.map((pr) => Number(pr.id));
+      const ph = rxIds.map(() => '?').join(',');
+      const rxItems = await query<Record<string, unknown>>(
+        `SELECT pi.*, m.code, m.medicine_name, m.generic_name, m.strength, m.form
+         FROM prescription_items pi
+         INNER JOIN medicines m ON m.id = pi.medicine_id
+         WHERE pi.prescription_id IN (${ph})
+         ORDER BY pi.id ASC`,
+        rxIds
+      );
+      const byRx = new Map<number, Record<string, unknown>[]>();
+      for (const it of rxItems) {
+        const k = Number(it.prescription_id);
+        if (!byRx.has(k)) byRx.set(k, []);
+        byRx.get(k)!.push(it);
+      }
+      for (const pr of prescriptions) {
+        pr.items = byRx.get(Number(pr.id)) || [];
+      }
+    }
+
+    res.json({
+      patient,
+      breakGlassActive: access.breakGlassActive,
+      vitalsHistory,
+      recentVisits,
+      admissions,
+      activeMedOrders,
+      prescriptions,
+      labResults,
+      imagingResults,
+      diagnoses,
+      referrals,
+    });
+  }
+);
 
 router.post('/patients/:id/break-glass', requireAuth, requirePermission('patient.read'), async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
@@ -3514,13 +4069,14 @@ router.get(
   async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
   const visitRow = await queryOne<Record<string, unknown>>(
-    `SELECT v.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.allergies, p.blood_group, p.patient_type,
-            u.full_name AS doctor_name,
+    `SELECT v.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.allergies, p.chronic_conditions, p.blood_group, p.patient_type,
+            u.full_name AS doctor_name, u_sig.full_name AS signed_by_name,
             ci.invoice_number AS consultation_invoice_number,
             ci.status AS consultation_invoice_status
      FROM visits v
      INNER JOIN patients p ON p.id = v.patient_id
      LEFT JOIN users u ON u.id = v.doctor_id
+     LEFT JOIN users u_sig ON u_sig.id = v.signed_by
      LEFT JOIN invoices ci ON ci.id = v.consultation_invoice_id
      WHERE v.id = ?`,
     [id]
@@ -3545,7 +4101,7 @@ router.get(
   const canSeeClinical = access.clinicalAuthorized;
   const canSeeVitals = canSeeClinical || hasPermission(req.user!, 'vitals.read');
 
-  const [vitals, labOrders, imagingOrders, prescriptions, nursingProcedures] = await Promise.all([
+  const [vitals, labOrders, imagingOrders, prescriptions, nursingProcedures, diagnoses, addenda, referrals] = await Promise.all([
     canSeeVitals ? query('SELECT * FROM vitals WHERE visit_id = ? ORDER BY id DESC', [id]) : Promise.resolve([]),
     query<Record<string, unknown>>(
       `SELECT lo.*, lt.code AS test_code, lt.name AS test_name, lt.unit, lt.reference_range, lt.analyte_template_json,
@@ -3568,10 +4124,14 @@ router.get(
     ),
     canSeeClinical
       ? query<Record<string, unknown>>(
-          `SELECT pr.*, i.invoice_number, i.status AS invoice_status
+          `SELECT pr.*, COALESCE(pr.prescription_type, 'OUTPATIENT') AS prescription_type,
+                  i.invoice_number, i.status AS invoice_status,
+                  u.full_name AS doctor_name
            FROM prescriptions pr
            LEFT JOIN invoices i ON i.id = pr.invoice_id
-           WHERE pr.visit_id = ?`,
+           LEFT JOIN users u ON u.id = pr.doctor_id
+           WHERE pr.visit_id = ?
+           ORDER BY pr.id DESC`,
           [id]
         )
       : Promise.resolve([]),
@@ -3588,13 +4148,44 @@ router.get(
           [id]
         )
       : Promise.resolve([]),
+    canSeeClinical
+      ? query(
+          `SELECT cd.*, u.full_name AS recorded_by_name
+           FROM clinical_diagnoses cd
+           LEFT JOIN users u ON u.id = cd.recorded_by
+           WHERE cd.visit_id = ?
+           ORDER BY CASE cd.diagnosis_type WHEN 'primary' THEN 0 ELSE 1 END, cd.id ASC`,
+          [id]
+        )
+      : Promise.resolve([]),
+    canSeeClinical
+      ? query(
+          `SELECT cna.*, u.full_name AS author_name
+           FROM clinical_note_addenda cna
+           LEFT JOIN users u ON u.id = cna.author_id
+           WHERE (cna.entity_type = 'visit' AND cna.entity_id = ?) OR cna.visit_id = ?
+           ORDER BY cna.id ASC`,
+          [id, id]
+        )
+      : Promise.resolve([]),
+    canSeeClinical
+      ? query(
+          `SELECT cr.*, u.full_name AS ordered_by_name, u_tgt.full_name AS target_doctor_name
+           FROM clinical_referrals cr
+           LEFT JOIN users u ON u.id = cr.ordered_by
+           LEFT JOIN users u_tgt ON u_tgt.id = cr.target_doctor_id
+           WHERE cr.visit_id = ?
+           ORDER BY cr.id DESC`,
+          [id]
+        )
+      : Promise.resolve([]),
   ]);
 
   if (canSeeClinical && prescriptions.length > 0) {
     const rxIds = prescriptions.map((pr) => pr.id);
     const ph = rxIds.map(() => '?').join(',');
     const allItems = await query<Record<string, unknown>>(
-      `SELECT pi.*, m.generic_name, m.strength, m.form, m.stock_qty, m.unit_price AS catalog_unit_price
+      `SELECT pi.*, m.code, m.medicine_name, m.generic_name, m.brand_name, m.strength, m.form, m.stock_qty, m.unit_price AS catalog_unit_price
        FROM prescription_items pi
        INNER JOIN medicines m ON m.id = pi.medicine_id
        WHERE pi.prescription_id IN (${ph})`,
@@ -3633,6 +4224,7 @@ router.get(
         ...baseVisit,
         allergies: 'Restricted',
         blood_group: 'Restricted',
+        chronic_conditions: null,
         history_notes: null,
         exam_notes: null,
         diagnosis_code: null,
@@ -3649,6 +4241,9 @@ router.get(
     imagingOrders: canSeeClinical ? imagingOrders : imagingOrders.map((im) => ({ ...im, findings: null, impression: null })),
     prescriptions,
     nursingProcedures,
+    diagnoses,
+    addenda,
+    referrals,
   });
 });
 
@@ -4421,13 +5016,26 @@ router.patch(
     return res.status(403).json({ error: licenceCheck.error });
   }
 
-  const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null; status: string }>(
-    'SELECT id, patient_id, doctor_id, status FROM visits WHERE id = ?',
+  const visit = await queryOne<{
+    id: number;
+    patient_id: number;
+    doctor_id: number | null;
+    status: string;
+    note_status: string | null;
+    chief_complaint: string | null;
+    diagnosis_text: string | null;
+  }>(
+    'SELECT id, patient_id, doctor_id, status, note_status, chief_complaint, diagnosis_text FROM visits WHERE id = ?',
     [visitId]
   );
   if (!visit) return res.status(404).json({ error: 'Visit not found' });
   if (visit.status === 'closed') {
     return res.status(409).json({ error: 'Visit is closed and locked. Manager approval is required to reopen.' });
+  }
+  if (visit.note_status === 'signed') {
+    return res.status(409).json({
+      error: 'Signed Clinical Note Locked: Direct edits are blocked after signing. Submit a formal Post-Sign Addendum instead.',
+    });
   }
   if (
     visit.doctor_id != null &&
@@ -4448,33 +5056,125 @@ router.patch(
     }
   }
 
-  const { chief_complaint, history_notes, exam_notes, diagnosis_code, diagnosis_text, treatment_plan, follow_up_date } = req.body || {};
+  const {
+    action = 'save_draft',
+    chief_complaint,
+    history_notes,
+    exam_notes,
+    diagnosis_code,
+    diagnosis_text,
+    diagnoses,
+    treatment_plan,
+    clinical_goals,
+    chronic_conditions,
+    follow_up_date,
+  } = req.body || {};
 
-  await execute(
-    `UPDATE visits
-     SET doctor_id = COALESCE(doctor_id, ?),
-         chief_complaint = COALESCE(?, chief_complaint),
-         history_notes = COALESCE(?, history_notes),
-         exam_notes = COALESCE(?, exam_notes),
-         diagnosis_code = COALESCE(?, diagnosis_code),
-         diagnosis_text = COALESCE(?, diagnosis_text),
-         treatment_plan = COALESCE(?, treatment_plan),
-         follow_up_date = COALESCE(?, follow_up_date),
-         status = CASE WHEN status = 'triage' THEN 'in_consultation' ELSE status END,
-         workflow_stage = CASE WHEN workflow_stage IN ('awaiting_payment','paid_awaiting_vitals','ready_for_doctor','results_ready') THEN 'in_consultation' ELSE workflow_stage END
-     WHERE id = ?`,
-    [
-      req.user!.id,
-      chief_complaint ?? null,
-      history_notes ?? null,
-      exam_notes ?? null,
-      diagnosis_code ?? null,
-      diagnosis_text ?? null,
-      treatment_plan ?? null,
-      follow_up_date ?? null,
-      visitId,
-    ]
-  );
+  if (!['save_draft', 'sign'].includes(String(action))) {
+    return res.status(400).json({ error: "Invalid consultation action. Use 'save_draft' or 'sign'." });
+  }
+
+  const structuredDiagnoses: Array<{ icd_code: string | null; description: string; diagnosis_type: 'primary' | 'secondary' }> = [];
+  if (Array.isArray(diagnoses)) {
+    for (const d of diagnoses) {
+      const desc = String(d?.description || '').trim();
+      if (!desc) continue;
+      structuredDiagnoses.push({
+        icd_code: d?.icd_code ? String(d.icd_code).trim().toUpperCase() : null,
+        description: desc,
+        diagnosis_type: d?.diagnosis_type === 'secondary' ? 'secondary' : 'primary',
+      });
+    }
+  }
+  const primaryDiag = structuredDiagnoses.find((d) => d.diagnosis_type === 'primary') || structuredDiagnoses[0];
+  const resolvedDiagCode = primaryDiag ? primaryDiag.icd_code : diagnosis_code ?? null;
+  const resolvedDiagText = primaryDiag ? primaryDiag.description : diagnosis_text ?? null;
+
+  if (action === 'sign') {
+    const effectiveComplaint = String(chief_complaint ?? visit.chief_complaint ?? '').trim();
+    const effectiveDiag = String(resolvedDiagText ?? visit.diagnosis_text ?? '').trim();
+    if (!effectiveComplaint || !effectiveDiag) {
+      return res.status(400).json({
+        error: 'Chief Complaint and at least one Assessment/Diagnosis are required before signing and locking the clinical note.',
+      });
+    }
+  }
+
+  const signedNow = action === 'sign' ? nowSql() : null;
+
+  await withTransaction(async () => {
+    await execute(
+      `UPDATE visits
+       SET doctor_id = COALESCE(doctor_id, ?),
+           chief_complaint = COALESCE(?, chief_complaint),
+           history_notes = COALESCE(?, history_notes),
+           exam_notes = COALESCE(?, exam_notes),
+           diagnosis_code = COALESCE(?, diagnosis_code),
+           diagnosis_text = COALESCE(?, diagnosis_text),
+           treatment_plan = COALESCE(?, treatment_plan),
+           clinical_goals = COALESCE(?, clinical_goals),
+           follow_up_date = COALESCE(?, follow_up_date),
+           note_status = CASE WHEN ? = 'sign' THEN 'signed' ELSE COALESCE(note_status, 'draft') END,
+           signed_by = CASE WHEN ? = 'sign' THEN ? ELSE signed_by END,
+           signed_at = CASE WHEN ? = 'sign' THEN ? ELSE signed_at END,
+           status = CASE WHEN status = 'triage' THEN 'in_consultation' ELSE status END,
+           workflow_stage = CASE WHEN workflow_stage IN ('awaiting_payment','paid_awaiting_vitals','ready_for_doctor','results_ready') THEN 'in_consultation' ELSE workflow_stage END,
+           updated_at = ?
+       WHERE id = ?`,
+      [
+        req.user!.id,
+        chief_complaint ?? null,
+        history_notes ?? null,
+        exam_notes ?? null,
+        resolvedDiagCode,
+        resolvedDiagText,
+        treatment_plan ?? null,
+        clinical_goals ?? null,
+        follow_up_date ?? null,
+        action,
+        action,
+        req.user!.id,
+        action,
+        signedNow,
+        nowSql(),
+        visitId,
+      ]
+    );
+
+    if (chronic_conditions !== undefined) {
+      await execute('UPDATE patients SET chronic_conditions = ? WHERE id = ?', [
+        chronic_conditions ? String(chronic_conditions).trim() : null,
+        visit.patient_id,
+      ]);
+    }
+
+    if (Array.isArray(diagnoses)) {
+      await execute('DELETE FROM clinical_diagnoses WHERE visit_id = ?', [visitId]);
+      for (const sd of structuredDiagnoses) {
+        await execute(
+          `INSERT INTO clinical_diagnoses (visit_id, patient_id, icd_code, description, diagnosis_type, clinical_status, recorded_by)
+           VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+          [visitId, visit.patient_id, sd.icd_code, sd.description, sd.diagnosis_type, req.user!.id]
+        );
+      }
+    } else if (resolvedDiagText) {
+      const existingDiag = await queryOne<{ id: number }>("SELECT id FROM clinical_diagnoses WHERE visit_id = ? AND diagnosis_type = 'primary' LIMIT 1", [visitId]);
+      if (existingDiag) {
+        await execute('UPDATE clinical_diagnoses SET icd_code = ?, description = ?, recorded_by = ? WHERE id = ?', [
+          resolvedDiagCode,
+          String(resolvedDiagText).trim(),
+          req.user!.id,
+          existingDiag.id,
+        ]);
+      } else {
+        await execute(
+          `INSERT INTO clinical_diagnoses (visit_id, patient_id, icd_code, description, diagnosis_type, clinical_status, recorded_by)
+           VALUES (?, ?, ?, ?, 'primary', 'active', ?)`,
+          [visitId, visit.patient_id, resolvedDiagCode, String(resolvedDiagText).trim(), req.user!.id]
+        );
+      }
+    }
+  });
 
   let followUpAppointmentId: number | null = null;
   if (follow_up_date && /^\d{4}-\d{2}-\d{2}$/.test(String(follow_up_date))) {
@@ -4493,7 +5193,7 @@ router.patch(
       const fuRes = await execute(
         `INSERT INTO appointments (patient_id, doctor_id, appointment_date, start_time, end_time, visit_type, reason, status, created_by)
          VALUES (?, ?, ?, ?, ?, 'follow-up', ?, 'scheduled', ?)`,
-        [visit.patient_id, assignedDoc, String(follow_up_date), startTime, endTime, `Follow-up for ${diagnosis_text || 'consultation'}`, req.user!.id]
+        [visit.patient_id, assignedDoc, String(follow_up_date), startTime, endTime, `Follow-up for ${resolvedDiagText || 'consultation'}`, req.user!.id]
       );
       followUpAppointmentId = fuRes.insertId;
     }
@@ -4501,17 +5201,228 @@ router.patch(
 
   await writeAuditLog({
     user: req.user,
-    action: 'visit.update',
+    action: action === 'sign' ? 'visit.note.sign' : 'visit.update',
     entityType: 'visit',
     entityId: visitId,
     patientId: visit.patient_id,
-    after: { diagnosis_code, diagnosis_text, follow_up_date, followUpAppointmentId },
+    after: {
+      noteStatus: action === 'sign' ? 'signed' : 'draft',
+      diagnosis_code: resolvedDiagCode,
+      diagnosis_text: resolvedDiagText,
+      diagnosisCount: structuredDiagnoses.length,
+      follow_up_date,
+      followUpAppointmentId,
+    },
     req,
   });
 
   broadcastClinicEvent('visit:updated', { visitId });
-  res.json({ ok: true, followUpAppointmentId });
+  res.json({ ok: true, noteStatus: action === 'sign' ? 'signed' : 'draft', signedAt: signedNow, followUpAppointmentId });
 });
+
+router.post(
+  '/visits/:id/addenda',
+  requireAuth,
+  authorize('visit.update', { checkDoctorAssignment: true, visitIdParam: 'id' }),
+  async (req: AuthRequest, res: Response) => {
+    const visitId = Number(req.params.id);
+    const { addendum_text, reason } = req.body || {};
+    if (!String(addendum_text || '').trim() || String(reason || '').trim().length < 5) {
+      return res.status(400).json({ error: 'Addendum text and formal clinical amendment reason (min 5 chars) are required.' });
+    }
+    const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null }>(
+      'SELECT id, patient_id, doctor_id FROM visits WHERE id = ?',
+      [visitId]
+    );
+    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+
+    const ins = await execute(
+      `INSERT INTO clinical_note_addenda (entity_type, entity_id, visit_id, patient_id, addendum_text, reason, author_id)
+       VALUES ('visit', ?, ?, ?, ?, ?, ?)`,
+      [visitId, visitId, visit.patient_id, String(addendum_text).trim(), String(reason).trim(), req.user!.id]
+    );
+    await writeAuditLog({
+      user: req.user,
+      action: 'visit.note.addendum',
+      entityType: 'clinical_note_addendum',
+      entityId: ins.insertId,
+      patientId: visit.patient_id,
+      reason: String(reason).trim(),
+      after: { visitId, addendum_text: String(addendum_text).trim() },
+      req,
+    });
+    broadcastClinicEvent('visit:updated', { visitId });
+    res.status(201).json({ id: ins.insertId });
+  }
+);
+
+router.get(
+  '/visits/:id/print',
+  requireAuth,
+  authorize(['visit.read', 'patient.clinical.read'], { checkDoctorAssignment: true, visitIdParam: 'id' }),
+  async (req: AuthRequest, res: Response) => {
+    const visitId = Number(req.params.id);
+    const [visitRow, settings] = await Promise.all([
+      queryOne<Record<string, unknown>>(
+        `SELECT v.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.phone, p.address, p.blood_group, p.allergies, p.chronic_conditions, p.patient_type,
+                u.full_name AS doctor_name, u.specialty AS doctor_specialty,
+                COALESCE(he.department_name, sc.department_name, u.specialty, 'Outpatient Department') AS doctor_department,
+                COALESCE(he.licence_number, sc.licence_number) AS doctor_license,
+                u_sig.full_name AS signed_by_name
+         FROM visits v
+         INNER JOIN patients p ON p.id = v.patient_id
+         LEFT JOIN users u ON u.id = v.doctor_id
+         LEFT JOIN hr_employees he ON he.user_id = u.id
+         LEFT JOIN staff_contracts sc ON sc.user_id = u.id
+         LEFT JOIN users u_sig ON u_sig.id = v.signed_by
+         WHERE v.id = ?`,
+        [visitId]
+      ),
+      getClinicSettings(),
+    ]);
+    if (!visitRow) return res.status(404).json({ error: 'Visit not found' });
+
+    const [vitals, diagnoses, addenda, labOrders, imagingOrders, prescriptions, referrals] = await Promise.all([
+      query('SELECT * FROM vitals WHERE visit_id = ? ORDER BY id DESC LIMIT 3', [visitId]),
+      query('SELECT * FROM clinical_diagnoses WHERE visit_id = ? ORDER BY CASE diagnosis_type WHEN \'primary\' THEN 0 ELSE 1 END, id ASC', [visitId]),
+      query(
+        `SELECT cna.*, u.full_name AS author_name FROM clinical_note_addenda cna LEFT JOIN users u ON u.id = cna.author_id WHERE cna.visit_id = ? ORDER BY cna.id ASC`,
+        [visitId]
+      ),
+      query(
+        `SELECT lo.*, lt.code AS test_code, lt.name AS test_name, lt.unit, lt.reference_range
+         FROM lab_orders lo INNER JOIN lab_tests lt ON lt.id = lo.test_id WHERE lo.visit_id = ?`,
+        [visitId]
+      ),
+      query(
+        `SELECT io.*, ic.code AS exam_code, ic.name AS exam_name, ic.modality
+         FROM imaging_orders io INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id WHERE io.visit_id = ?`,
+        [visitId]
+      ),
+      query<Record<string, unknown>>(
+        `SELECT pr.*, COALESCE(pr.prescription_type, 'OUTPATIENT') AS prescription_type
+         FROM prescriptions pr WHERE pr.visit_id = ? ORDER BY pr.id DESC`,
+        [visitId]
+      ),
+      query('SELECT * FROM clinical_referrals WHERE visit_id = ? ORDER BY id DESC', [visitId]),
+    ]);
+
+    if (prescriptions.length > 0) {
+      const rxIds = prescriptions.map((pr) => Number(pr.id));
+      const ph = rxIds.map(() => '?').join(',');
+      const rxItems = await query<Record<string, unknown>>(
+        `SELECT pi.*, m.code, m.medicine_name, m.generic_name, m.strength, m.form
+         FROM prescription_items pi INNER JOIN medicines m ON m.id = pi.medicine_id WHERE pi.prescription_id IN (${ph})`,
+        rxIds
+      );
+      const map = new Map<number, Record<string, unknown>[]>();
+      for (const it of rxItems) {
+        const k = Number(it.prescription_id);
+        if (!map.has(k)) map.set(k, []);
+        map.get(k)!.push(it);
+      }
+      for (const pr of prescriptions) pr.items = map.get(Number(pr.id)) || [];
+    }
+
+    res.json({
+      clinic: {
+        name: settings.clinicName,
+        legalName: settings.profile?.legalName,
+        address: settings.profile?.address,
+        phone: settings.profile?.phone,
+        email: settings.profile?.email,
+        taxId: settings.profile?.taxId,
+      },
+      visit: visitRow,
+      vitals,
+      diagnoses,
+      addenda,
+      labOrders,
+      imagingOrders,
+      prescriptions,
+      referrals,
+    });
+  }
+);
+
+router.post(
+  '/visits/:id/referrals',
+  requireAuth,
+  authorize(['visit.update', 'order.lab.create'], { checkDoctorAssignment: true, visitIdParam: 'id' }),
+  async (req: AuthRequest, res: Response) => {
+    const visitId = Number(req.params.id);
+    const { referral_type = 'specialist', target_specialty, target_doctor_id, urgency = 'routine', reason, clinical_summary } = req.body || {};
+    if (!String(target_specialty || '').trim() || !String(reason || '').trim()) {
+      return res.status(400).json({ error: 'Target specialty/procedure and clinical reason are required.' });
+    }
+    const validUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
+    const validType = referral_type === 'procedure' ? 'procedure' : 'specialist';
+
+    const visit = await queryOne<{ id: number; patient_id: number; status: string }>('SELECT id, patient_id, status FROM visits WHERE id = ?', [visitId]);
+    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (visit.status === 'closed') return res.status(409).json({ error: 'Cannot create referrals on a closed visit.' });
+
+    const ins = await execute(
+      `INSERT INTO clinical_referrals (visit_id, patient_id, ordered_by, referral_type, target_specialty, target_doctor_id, urgency, reason, clinical_summary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        visitId,
+        visit.patient_id,
+        req.user!.id,
+        validType,
+        String(target_specialty).trim(),
+        target_doctor_id ? Number(target_doctor_id) : null,
+        validUrgency,
+        String(reason).trim(),
+        clinical_summary ? String(clinical_summary).trim() : null,
+      ]
+    );
+    await writeAuditLog({
+      user: req.user,
+      action: 'clinical.referral.create',
+      entityType: 'clinical_referral',
+      entityId: ins.insertId,
+      patientId: visit.patient_id,
+      after: { validType, target_specialty, urgency: validUrgency },
+      req,
+    });
+    broadcastClinicEvent('visit:updated', { visitId });
+    res.status(201).json({ id: ins.insertId });
+  }
+);
+
+router.patch(
+  '/referrals/:id',
+  requireAuth,
+  authorize(['visit.update', 'ipd.admission.create']),
+  async (req: AuthRequest, res: Response) => {
+    const refId = Number(req.params.id);
+    const { status } = req.body || {};
+    if (!['pending', 'accepted', 'completed', 'cancelled'].includes(String(status))) {
+      return res.status(400).json({ error: 'Invalid referral status.' });
+    }
+    const refRow = await queryOne<{ id: number; patient_id: number; visit_id: number | null; admission_id: number | null }>(
+      'SELECT id, patient_id, visit_id, admission_id FROM clinical_referrals WHERE id = ?',
+      [refId]
+    );
+    if (!refRow) return res.status(404).json({ error: 'Referral not found' });
+    if (isDoctorOnly(req.user!)) {
+      const access = await assertPatientAccess(req.user!, refRow.patient_id);
+      if (!access.allowed) return res.status(403).json({ error: 'Access denied to update referral for unassigned patient.' });
+    }
+    await execute('UPDATE clinical_referrals SET status = ? WHERE id = ?', [status, refId]);
+    await writeAuditLog({
+      user: req.user,
+      action: 'clinical.referral.update',
+      entityType: 'clinical_referral',
+      entityId: refId,
+      patientId: refRow.patient_id,
+      after: { status },
+      req,
+    });
+    res.json({ ok: true });
+  }
+);
 
 router.post(
   '/visits/:id/close',
@@ -4575,8 +5486,9 @@ router.post(
   }),
   async (req: AuthRequest, res: Response) => {
   const visitId = Number(req.params.id);
-  const { test_id } = req.body || {};
+  const { test_id, urgency = 'routine' } = req.body || {};
   if (!test_id) return res.status(400).json({ error: 'test_id is required' });
+  const cleanUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
 
   const result = await withTransaction(async () => {
     const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null; status: string }>(
@@ -4626,8 +5538,8 @@ router.post(
     });
 
     const orderRes = await execute(
-      'INSERT INTO lab_orders (visit_id, patient_id, test_id, invoice_id, ordered_by, status) VALUES (?, ?, ?, ?, ?, ?)',
-      [visitId, visit.patient_id, test.id, invRes.insertId, req.user!.id, 'ordered']
+      'INSERT INTO lab_orders (visit_id, patient_id, test_id, invoice_id, ordered_by, urgency, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [visitId, visit.patient_id, test.id, invRes.insertId, req.user!.id, cleanUrgency, 'ordered']
     );
 
     await execute("UPDATE visits SET status = 'awaiting_results', workflow_stage = 'awaiting_diagnostics' WHERE id = ?", [visitId]);
@@ -4636,17 +5548,17 @@ router.post(
       await createNotification({
         targetRole: 'CSH',
         title: 'Diagnostic Payment Due (Lab)',
-        message: `${test.name} ordered (${invNum}) — collect payment to unlock Lab.`,
-        severity: 'info',
+        message: `${test.name} [${cleanUrgency}] ordered (${invNum}) — collect payment to unlock Lab.`,
+        severity: cleanUrgency === 'STAT' ? 'warning' : 'info',
         entityType: 'invoice',
         entityId: invRes.insertId,
       });
     } else {
       await createNotification({
         targetRole: 'LAB',
-        title: 'New Cleared Lab Order',
-        message: `${test.name} ordered (${invNum}) — ready for sample collection.`,
-        severity: 'info',
+        title: cleanUrgency === 'STAT' ? 'STAT Lab Order' : 'New Cleared Lab Order',
+        message: `${test.name} [${cleanUrgency}] ordered (${invNum}) — ready for sample collection.`,
+        severity: cleanUrgency === 'STAT' ? 'critical' : 'info',
         entityType: 'lab_order',
         entityId: orderRes.insertId,
       });
@@ -4658,11 +5570,11 @@ router.post(
       entityType: 'lab_order',
       entityId: orderRes.insertId,
       patientId: visit.patient_id,
-      after: { test_code: test.code, invoice_number: invNum },
+      after: { test_code: test.code, urgency: cleanUrgency, invoice_number: invNum },
       req,
     });
 
-    return { ok: true as const, id: orderRes.insertId, invoiceNumber: invNum, invoiceStatus: invStatus };
+    return { ok: true as const, id: orderRes.insertId, urgency: cleanUrgency, invoiceNumber: invNum, invoiceStatus: invStatus };
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
@@ -4681,8 +5593,9 @@ router.post(
   }),
   async (req: AuthRequest, res: Response) => {
   const visitId = Number(req.params.id);
-  const { catalog_id, clinical_question } = req.body || {};
+  const { catalog_id, clinical_question, urgency = 'routine' } = req.body || {};
   if (!catalog_id) return res.status(400).json({ error: 'catalog_id is required' });
+  const cleanUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
 
   const result = await withTransaction(async () => {
     const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null; status: string }>(
@@ -4732,17 +5645,17 @@ router.post(
     });
 
     const ordRes = await execute(
-      'INSERT INTO imaging_orders (visit_id, patient_id, catalog_id, invoice_id, ordered_by, clinical_question, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [visitId, visit.patient_id, exam.id, invRes.insertId, req.user!.id, clinical_question || null, 'ordered']
+      'INSERT INTO imaging_orders (visit_id, patient_id, catalog_id, invoice_id, ordered_by, urgency, clinical_question, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [visitId, visit.patient_id, exam.id, invRes.insertId, req.user!.id, cleanUrgency, clinical_question || null, 'ordered']
     );
 
     await execute("UPDATE visits SET status = 'awaiting_results', workflow_stage = 'awaiting_diagnostics' WHERE id = ?", [visitId]);
 
     await createNotification({
       targetRole: invStatus === 'unpaid' ? 'CSH' : 'IMG',
-      title: invStatus === 'unpaid' ? 'Diagnostic Payment Due (Imaging)' : 'New Imaging Order',
-      message: `${exam.name} ordered (${invNum}).`,
-      severity: 'info',
+      title: invStatus === 'unpaid' ? 'Diagnostic Payment Due (Imaging)' : cleanUrgency === 'STAT' ? 'STAT Imaging Order' : 'New Imaging Order',
+      message: `${exam.name} [${cleanUrgency}] ordered (${invNum}).`,
+      severity: cleanUrgency === 'STAT' ? 'warning' : 'info',
       entityType: 'imaging_order',
       entityId: ordRes.insertId,
     });
@@ -4753,11 +5666,11 @@ router.post(
       entityType: 'imaging_order',
       entityId: ordRes.insertId,
       patientId: visit.patient_id,
-      after: { exam_code: exam.code, invoice_number: invNum },
+      after: { exam_code: exam.code, urgency: cleanUrgency, invoice_number: invNum },
       req,
     });
 
-    return { ok: true as const, id: ordRes.insertId, invoiceNumber: invNum, invoiceStatus: invStatus };
+    return { ok: true as const, id: ordRes.insertId, urgency: cleanUrgency, invoiceNumber: invNum, invoiceStatus: invStatus };
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
@@ -4765,6 +5678,382 @@ router.post(
   broadcastClinicEvent('visit:updated', { visitId });
   res.status(201).json(result);
 });
+
+async function createStructuredPrescription(params: {
+  req: AuthRequest;
+  visitId?: number | null;
+  admissionId?: number | null;
+  prescriptionType?: string;
+  body: Record<string, unknown>;
+}): Promise<{ ok: true; statusCode: number; payload: Record<string, unknown> } | { ok: false; statusCode: number; payload: Record<string, unknown> }> {
+  const { req, body } = params;
+  const licenceCheck = await checkActiveClinicianLicence(req.user!.id);
+  if (!licenceCheck.valid) {
+    return { ok: false, statusCode: 403, payload: { error: licenceCheck.error } };
+  }
+
+  const rawType = String(params.prescriptionType || body.prescription_type || (params.admissionId ? 'INPATIENT' : 'OUTPATIENT'))
+    .trim()
+    .toUpperCase();
+  if (!['OUTPATIENT', 'INPATIENT', 'DISCHARGE'].includes(rawType)) {
+    return { ok: false, statusCode: 400, payload: { error: "prescription_type must be 'OUTPATIENT', 'INPATIENT', or 'DISCHARGE'." } };
+  }
+
+  const rawItems = body.items;
+  const normalizedItems: Array<Record<string, unknown>> =
+    Array.isArray(rawItems) && rawItems.length > 0
+      ? (rawItems as Array<Record<string, unknown>>)
+      : body.medicine_id && body.dosage && body.frequency && body.quantity
+        ? [body]
+        : [];
+
+  if (normalizedItems.length === 0) {
+    return { ok: false, statusCode: 400, payload: { error: 'At least one prescription item with medicine, dosage, frequency, and positive quantity is required.' } };
+  }
+
+  for (const it of normalizedItems) {
+    const qty = Number(it.quantity);
+    const dur = Number(it.duration_days ?? 5);
+    if (!it.medicine_id || !String(it.dosage || '').trim() || !String(it.frequency || '').trim() || !Number.isFinite(qty) || qty <= 0) {
+      return { ok: false, statusCode: 400, payload: { error: 'Every prescription item requires an active medicine, dosage, frequency, and positive quantity (> 0).' } };
+    }
+    if (!Number.isFinite(dur) || dur <= 0) {
+      return { ok: false, statusCode: 400, payload: { error: 'Duration (days) must be a positive number.' } };
+    }
+  }
+
+  let visitId = params.visitId ?? (body.visit_id ? Number(body.visit_id) : null);
+  let admissionId = params.admissionId ?? (body.admission_id ? Number(body.admission_id) : null);
+  let patientId: number | null = null;
+  let bedId: number | null = body.bed_id ? Number(body.bed_id) : null;
+  let wardBedLabel = '';
+
+  if (visitId) {
+    const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null; status: string }>(
+      'SELECT id, patient_id, doctor_id, status FROM visits WHERE id = ?',
+      [visitId]
+    );
+    if (!visit) return { ok: false, statusCode: 404, payload: { error: 'Visit not found' } };
+    if (isDoctorOnly(req.user!) && Number(visit.doctor_id) !== req.user!.id) {
+      const access = await assertPatientAccess(req.user!, visit.patient_id);
+      if (!access.breakGlassActive) {
+        return { ok: false, statusCode: 403, payload: { error: 'You may only prescribe for your own assigned patients.' } };
+      }
+    }
+    if (visit.status === 'closed' && rawType === 'OUTPATIENT') {
+      return { ok: false, statusCode: 409, payload: { error: 'Cannot prescribe on a closed visit.' } };
+    }
+    patientId = visit.patient_id;
+  }
+
+  if (admissionId) {
+    const adm = await queryOne<{
+      id: number;
+      admission_number: string;
+      patient_id: number;
+      visit_id: number | null;
+      admitting_doctor_id: number;
+      attending_doctor_id: number | null;
+      bed_id: number | null;
+      status: string;
+      ward_name: string;
+      bed_number: string | null;
+    }>(
+      `SELECT a.id, a.admission_number, a.patient_id, a.visit_id, a.admitting_doctor_id, a.attending_doctor_id, a.bed_id, a.status,
+              w.name AS ward_name, b.bed_number
+       FROM admissions a
+       INNER JOIN wards w ON w.id = a.ward_id
+       LEFT JOIN beds b ON b.id = a.bed_id
+       WHERE a.id = ?`,
+      [admissionId]
+    );
+    if (!adm) return { ok: false, statusCode: 404, payload: { error: 'Inpatient admission not found' } };
+    if (adm.status === 'discharged' && rawType !== 'DISCHARGE') {
+      return { ok: false, statusCode: 409, payload: { error: 'Cannot issue inpatient prescription for a discharged admission.' } };
+    }
+    if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
+      const access = await assertPatientAccess(req.user!, adm.patient_id);
+      if (!access.allowed) {
+        return { ok: false, statusCode: 403, payload: { error: 'Access denied: inpatient admission belongs to another clinician.' } };
+      }
+    }
+    patientId = adm.patient_id;
+    visitId = visitId || adm.visit_id;
+    bedId = bedId || adm.bed_id;
+    wardBedLabel = `${adm.ward_name}${adm.bed_number ? ` · ${adm.bed_number}` : ''}`;
+  }
+
+  if (!patientId) {
+    return { ok: false, statusCode: 400, payload: { error: 'Either a valid visit_id or admission_id is required to prescribe.' } };
+  }
+
+  const medIds = [...new Set(normalizedItems.map((it) => Number(it.medicine_id)))];
+  const ph = medIds.map(() => '?').join(',');
+  const medRows = await query<{
+    id: number;
+    code: string;
+    medicine_name: string | null;
+    generic_name: string;
+    strength: string;
+    unit_price: number;
+    active: number;
+  }>(`SELECT id, code, medicine_name, generic_name, strength, unit_price, active FROM medicines WHERE id IN (${ph})`, medIds);
+  const medMap = new Map(medRows.map((m) => [Number(m.id), m]));
+  for (const idCheck of medIds) {
+    const m = medMap.get(idCheck);
+    if (!m) return { ok: false, statusCode: 404, payload: { error: `Medicine ID ${idCheck} not found` } };
+    if (Number(m.active) === 0) return { ok: false, statusCode: 409, payload: { error: `Medicine ${m.generic_name} is inactive and cannot be prescribed.` } };
+  }
+
+  const patient = await queryOne<{ patient_type: string; payer_name: string | null; allergies: string | null }>(
+    'SELECT patient_type, payer_name, allergies FROM patients WHERE id = ?',
+    [patientId]
+  );
+
+  // Allergy check
+  const allergyConflicts = normalizedItems
+    .map((it) => medMap.get(Number(it.medicine_id))!.generic_name)
+    .filter((name) => findAllergyConflicts(patient?.allergies, name));
+  const cleanOverrideReason = String(body.overrideAllergyReason || body.allergy_override_reason || '').trim();
+  if (allergyConflicts.length > 0 && cleanOverrideReason.length < 5) {
+    return {
+      ok: false,
+      statusCode: 409,
+      payload: {
+        error: `Allergy Warning: Patient has documented allergies (${patient?.allergies}) conflicting with [${allergyConflicts.join(', ')}]. Provide clinical override reason (min 5 chars) to prescribe.`,
+        allergyConflicts,
+      },
+    };
+  }
+
+  // Duplicate active ingredient / therapy detection (within prescription + active patient meds)
+  const genericCounts = new Map<string, number>();
+  const duplicateConflicts: string[] = [];
+  for (const it of normalizedItems) {
+    const gen = medMap.get(Number(it.medicine_id))!.generic_name.trim().toLowerCase();
+    genericCounts.set(gen, (genericCounts.get(gen) || 0) + 1);
+  }
+  for (const [gen, count] of genericCounts.entries()) {
+    if (count > 1) {
+      duplicateConflicts.push(`Duplicate active ingredient within prescription: ${gen}`);
+    }
+  }
+  const activeExistingMeds = await query<{ generic_name: string; rx_num: string | null }>(
+    `SELECT DISTINCT LOWER(m.generic_name) AS generic_name, pr.prescription_number AS rx_num
+     FROM prescription_items pi
+     INNER JOIN prescriptions pr ON pr.id = pi.prescription_id
+     INNER JOIN medicines m ON m.id = pi.medicine_id
+     WHERE pr.patient_id = ?
+       AND pr.status NOT IN ('cancelled','discontinued','expired')
+       AND pr.created_at >= datetime('now', '-14 days')
+       AND pi.discontinued_at IS NULL`,
+    [patientId]
+  ).catch(() => []);
+  const activeExistingOrderMeds = await query<{ medicine_name: string }>(
+    `SELECT medicine_name FROM medication_orders WHERE patient_id = ? AND status = 'active'`,
+    [patientId]
+  ).catch(() => []);
+
+  for (const [gen] of genericCounts.entries()) {
+    const matchRx = activeExistingMeds.find((e) => e.generic_name === gen);
+    if (matchRx) {
+      duplicateConflicts.push(`Active therapy overlap (${gen}) on existing ${matchRx.rx_num || 'prescription'}`);
+    }
+    const matchMar = activeExistingOrderMeds.find((mo) => mo.medicine_name.toLowerCase().includes(gen));
+    if (matchMar) {
+      duplicateConflicts.push(`Active IPD MAR overlap: ${matchMar.medicine_name}`);
+    }
+  }
+
+  const cleanDupOverride = String(body.overrideDuplicateReason || body.duplicate_override_reason || '').trim();
+  if (duplicateConflicts.length > 0 && cleanDupOverride.length < 5) {
+    return {
+      ok: false,
+      statusCode: 409,
+      payload: {
+        error: `Duplicate Therapy Warning: ${duplicateConflicts.join('; ')}. Provide clinical duplicate-therapy justification (min 5 chars) to proceed.`,
+        duplicateConflicts,
+      },
+    };
+  }
+
+  const rxNumber = await nextSequence('RX');
+  const today = await getClinicToday();
+  const phmCfgRow = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'pharmacy_config_json'"
+  );
+  let validityDays = 30;
+  if (phmCfgRow?.setting_value) {
+    try {
+      validityDays = Number(JSON.parse(phmCfgRow.setting_value).prescriptionValidityDays || 30);
+    } catch {
+      validityDays = 30;
+    }
+  }
+  const expDt = new Date(`${today}T00:00:00Z`);
+  expDt.setUTCDate(expDt.getUTCDate() + validityDays);
+  const rxExpiry = expDt.toISOString().slice(0, 10);
+  const syncToMar = Boolean(body.sync_to_mar ?? (rawType === 'INPATIENT' && admissionId));
+  const combinedNotes = [
+    body.notes ? String(body.notes).trim() : '',
+    cleanDupOverride ? `[Dup-Therapy Override: ${cleanDupOverride}]` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const rxId = await withTransaction(async () => {
+    const rxRes = await execute(
+      `INSERT INTO prescriptions (
+        prescription_number, prescription_type, visit_id, admission_id, bed_id, patient_id, doctor_id,
+        invoice_id, status, expiry_date, allergy_override_reason, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'awaiting_stock_check', ?, ?, ?)`,
+      [
+        rxNumber,
+        rawType,
+        visitId || null,
+        admissionId || null,
+        bedId || null,
+        patientId,
+        req.user!.id,
+        rxExpiry,
+        allergyConflicts.length > 0 ? cleanOverrideReason : null,
+        combinedNotes || null,
+      ]
+    );
+
+    const scheduleByFreq: Record<string, string[]> = {
+      OD: ['08:00'],
+      BID: ['08:00', '20:00'],
+      TID: ['08:00', '14:00', '20:00'],
+      QID: ['06:00', '12:00', '18:00', '23:00'],
+      STAT: [new Date().toISOString().slice(11, 16)],
+      PRN: ['PRN'],
+    };
+
+    for (const it of normalizedItems) {
+      const med = medMap.get(Number(it.medicine_id))!;
+      const qty = Math.max(1, Math.floor(Number(it.quantity)));
+      const dur = Math.max(1, Math.floor(Number(it.duration_days || 5)));
+      const route = String(it.route || 'Oral').trim();
+      const freq = String(it.frequency).trim();
+      const dose = String(it.dosage).trim();
+      const startAt = it.start_at ? String(it.start_at).trim() : null;
+      const prnCondition = it.prn_condition ? String(it.prn_condition).trim() : null;
+      const stopReviewAt = it.stop_review_at ? String(it.stop_review_at).trim() : null;
+      const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(med.unit_price || 0);
+
+      await execute(
+        `INSERT INTO prescription_items (
+          prescription_id, medicine_id, dosage, frequency, duration_days, quantity, selected_qty,
+          external_qty, unit_price, route, instructions, start_at, prn_condition, stop_review_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+        [
+          rxRes.insertId,
+          med.id,
+          dose,
+          freq,
+          dur,
+          qty,
+          qty,
+          unitPrice,
+          route,
+          it.instructions ? String(it.instructions).trim() : null,
+          startAt,
+          prnCondition,
+          stopReviewAt,
+        ]
+      );
+
+      if (syncToMar && admissionId && rawType === 'INPATIENT') {
+        const medDisplayName = med.medicine_name || `${med.generic_name} ${med.strength}`;
+        const isPrn = freq.toUpperCase() === 'PRN' || Boolean(prnCondition);
+        const slots = isPrn ? ['PRN'] : scheduleByFreq[freq.toUpperCase()] || ['08:00'];
+        const moRes = await execute(
+          `INSERT INTO medication_orders (
+            admission_id, patient_id, medicine_id, medicine_name, dose, route, frequency,
+            prn, prn_condition, start_at, stop_review_at, prescription_id, ordered_by, status
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?, ?, 'active')`,
+          [
+            admissionId,
+            patientId,
+            med.id,
+            medDisplayName,
+            dose,
+            route,
+            freq,
+            isPrn ? 1 : 0,
+            prnCondition,
+            startAt,
+            stopReviewAt,
+            rxRes.insertId,
+            req.user!.id,
+          ]
+        );
+        for (const slot of slots) {
+          await execute(
+            "INSERT INTO medication_administrations (admission_id, patient_id, medication_order_id, medicine_name, dose, scheduled_time, status) VALUES (?, ?, ?, ?, ?, ?, 'due')",
+            [admissionId, patientId, moRes.insertId, medDisplayName, `${dose} (${route})`, slot]
+          );
+        }
+      }
+    }
+
+    if (visitId && rawType === 'OUTPATIENT') {
+      await execute(
+        "UPDATE visits SET workflow_stage = CASE WHEN workflow_stage = 'awaiting_diagnostics' THEN workflow_stage ELSE 'awaiting_pharmacy' END WHERE id = ?",
+        [visitId]
+      );
+    }
+
+    await createNotification({
+      targetRole: 'PHA',
+      title: `${rawType} e-Prescription Stock Check Required`,
+      message: `New ${rawType} Rx ${rxNumber}${wardBedLabel ? ` (${wardBedLabel})` : ''} · ${normalizedItems.length} item${normalizedItems.length > 1 ? 's' : ''} awaiting pharmacy stock check.`,
+      severity: allergyConflicts.length > 0 || duplicateConflicts.length > 0 ? 'warning' : 'info',
+      entityType: 'prescription',
+      entityId: rxRes.insertId,
+    });
+
+    await writeAuditLog({
+      user: req.user,
+      action: 'prescription.create',
+      entityType: 'prescription',
+      entityId: rxRes.insertId,
+      patientId,
+      reason: cleanOverrideReason || cleanDupOverride || null,
+      after: {
+        prescriptionNumber: rxNumber,
+        prescriptionType: rawType,
+        admissionId,
+        bedId,
+        itemCount: normalizedItems.length,
+        medicines: normalizedItems.map((it) => ({ name: medMap.get(Number(it.medicine_id))!.generic_name, quantity: Number(it.quantity) })),
+        allergyConflicts,
+        duplicateConflicts,
+        syncToMar,
+        status: 'awaiting_stock_check',
+      },
+      req,
+    });
+
+    return rxRes.insertId;
+  });
+
+  broadcastClinicEvent('pharmacy:updated', { visitId, admissionId, prescriptionId: rxId });
+  if (visitId) broadcastClinicEvent('visit:updated', { visitId });
+  return {
+    ok: true,
+    statusCode: 201,
+    payload: {
+      id: rxId,
+      prescriptionNumber: rxNumber,
+      prescriptionType: rawType,
+      status: 'awaiting_stock_check',
+      patientAllergies: patient?.allergies,
+      duplicateWarningsAck: duplicateConflicts,
+    },
+  };
+}
 
 router.post(
   '/visits/:id/orders/prescription',
@@ -4775,122 +6064,319 @@ router.post(
     audit: { action: 'prescription.create', entityType: 'prescription', dedupeIfAudited: true },
   }),
   async (req: AuthRequest, res: Response) => {
-  const visitId = Number(req.params.id);
-  const licenceCheck = await checkActiveClinicianLicence(req.user!.id);
-  if (!licenceCheck.valid) {
-    return res.status(403).json({ error: licenceCheck.error });
-  }
-
-  const { items: rawItems, medicine_id, dosage, frequency, duration_days = 5, quantity = 1, instructions, notes, overrideAllergyReason, allergy_override_reason } = req.body || {};
-
-  const normalizedItems = Array.isArray(rawItems) && rawItems.length > 0
-    ? rawItems
-    : medicine_id && dosage && frequency && quantity
-      ? [{ medicine_id, dosage, frequency, duration_days, quantity, instructions }]
-      : [];
-
-  if (normalizedItems.length === 0) {
-    return res.status(400).json({ error: 'At least one prescription item with medicine, dosage, frequency, and quantity is required.' });
-  }
-
-  for (const it of normalizedItems) {
-    if (!it.medicine_id || !it.dosage || !it.frequency || Number(it.quantity) <= 0) {
-      return res.status(400).json({ error: 'Every prescription item requires medicine, dosage, frequency, and positive quantity.' });
-    }
-  }
-
-  const visit = await queryOne<{ id: number; patient_id: number; doctor_id: number | null; status: string }>(
-    'SELECT id, patient_id, doctor_id, status FROM visits WHERE id = ?',
-    [visitId]
-  );
-  if (!visit) return res.status(404).json({ error: 'Visit not found' });
-  if (isDoctorOnly(req.user!) && Number(visit.doctor_id) !== req.user!.id) {
-    const access = await assertPatientAccess(req.user!, visit.patient_id);
-    if (!access.breakGlassActive) {
-      return res.status(403).json({ error: 'You may only prescribe for your own assigned patients.' });
-    }
-  }
-  if (visit.status === 'closed') return res.status(409).json({ error: 'Cannot prescribe on a closed visit.' });
-
-  const medIds = [...new Set(normalizedItems.map((it) => Number(it.medicine_id)))];
-  const ph = medIds.map(() => '?').join(',');
-  const medRows = await query<{ id: number; code: string; generic_name: string; strength: string; unit_price: number }>(
-    `SELECT id, code, generic_name, strength, unit_price FROM medicines WHERE id IN (${ph})`,
-    medIds
-  );
-  const medMap = new Map(medRows.map((m) => [Number(m.id), m]));
-  for (const idCheck of medIds) {
-    if (!medMap.has(idCheck)) {
-      return res.status(404).json({ error: `Medicine ID ${idCheck} not found` });
-    }
-  }
-
-  const patient = await queryOne<{ patient_type: string; payer_name: string | null; allergies: string | null }>(
-    'SELECT patient_type, payer_name, allergies FROM patients WHERE id = ?',
-    [visit.patient_id]
-  );
-
-  const allergyConflicts = normalizedItems
-    .map((it) => medMap.get(Number(it.medicine_id))!.generic_name)
-    .filter((name) => findAllergyConflicts(patient?.allergies, name));
-  const cleanOverrideReason = String(overrideAllergyReason || allergy_override_reason || '').trim();
-  if (allergyConflicts.length > 0 && cleanOverrideReason.length < 5) {
-    return res.status(409).json({
-      error: `Allergy Warning: Patient has documented allergies (${patient?.allergies}) conflicting with [${allergyConflicts.join(', ')}]. Provide clinical override reason (min 5 chars) to prescribe.`,
-      allergyConflicts,
+    const out = await createStructuredPrescription({
+      req,
+      visitId: Number(req.params.id),
+      prescriptionType: req.body?.prescription_type || 'OUTPATIENT',
+      body: req.body || {},
     });
+    res.status(out.statusCode).json(out.payload);
   }
+);
 
-  const rxRes = await execute(
-    "INSERT INTO prescriptions (visit_id, patient_id, doctor_id, invoice_id, status, allergy_override_reason, notes) VALUES (?, ?, ?, NULL, 'awaiting_stock_check', ?, ?)",
-    [visitId, visit.patient_id, req.user!.id, allergyConflicts.length > 0 ? cleanOverrideReason : null, notes || null]
-  );
+router.post(
+  '/prescriptions',
+  requireAuth,
+  authorize('prescription.create', {
+    checkDoctorAssignment: true,
+    audit: { action: 'prescription.create', entityType: 'prescription', dedupeIfAudited: true },
+  }),
+  async (req: AuthRequest, res: Response) => {
+    const out = await createStructuredPrescription({
+      req,
+      visitId: req.body?.visit_id ? Number(req.body.visit_id) : null,
+      admissionId: req.body?.admission_id ? Number(req.body.admission_id) : null,
+      prescriptionType: req.body?.prescription_type,
+      body: req.body || {},
+    });
+    res.status(out.statusCode).json(out.payload);
+  }
+);
 
-  for (const it of normalizedItems) {
-    const med = medMap.get(Number(it.medicine_id))!;
-    const qty = Math.max(1, Number(it.quantity));
-    const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(med.unit_price || 0);
-    await execute(
-      `INSERT INTO prescription_items (prescription_id, medicine_id, dosage, frequency, duration_days, quantity, selected_qty, external_qty, unit_price, instructions)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      [rxRes.insertId, med.id, it.dosage, it.frequency, Number(it.duration_days || 5), qty, qty, unitPrice, it.instructions || null]
+router.put(
+  '/prescriptions/:id',
+  requireAuth,
+  authorize('prescription.create'),
+  async (req: AuthRequest, res: Response) => {
+    const rxId = Number(req.params.id);
+    const rx = await queryOne<{ id: number; patient_id: number; doctor_id: number; status: string }>(
+      'SELECT id, patient_id, doctor_id, status FROM prescriptions WHERE id = ?',
+      [rxId]
     );
+    if (!rx) return res.status(404).json({ error: 'Prescription not found.' });
+    if (isDoctorOnly(req.user!) && Number(rx.doctor_id) !== req.user!.id) {
+      return res.status(403).json({ error: 'Access denied: only the prescribing doctor may edit this prescription.' });
+    }
+    if (rx.status !== 'awaiting_stock_check') {
+      return res.status(409).json({
+        error: `Unfulfilled prescriptions can only be edited while 'awaiting_stock_check' (current: ${rx.status}). Cancel or Discontinue instead.`,
+      });
+    }
+    const existingSales = await queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM pharmacy_sales WHERE prescription_id = ? AND payment_status != 'cancelled'",
+      [rxId]
+    );
+    if (Number(existingSales?.cnt || 0) > 0) {
+      return res.status(409).json({ error: 'Prescription already has an active Pharmacy sale/invoice and cannot be edited directly.' });
+    }
+
+    const { items: rawItems, notes, overrideAllergyReason, allergy_override_reason } = req.body || {};
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ error: 'At least one medication item is required.' });
+    }
+    for (const it of rawItems) {
+      if (!it.medicine_id || !String(it.dosage || '').trim() || !String(it.frequency || '').trim() || Number(it.quantity) <= 0) {
+        return res.status(400).json({ error: 'Every item requires medicine, dosage, frequency, and positive quantity.' });
+      }
+    }
+
+    const medIds = [...new Set(rawItems.map((it) => Number(it.medicine_id)))];
+    const ph = medIds.map(() => '?').join(',');
+    const medRows = await query<{ id: number; generic_name: string; unit_price: number; active: number }>(
+      `SELECT id, generic_name, unit_price, active FROM medicines WHERE id IN (${ph})`,
+      medIds
+    );
+    const medMap = new Map(medRows.map((m) => [Number(m.id), m]));
+    for (const mid of medIds) {
+      const m = medMap.get(mid);
+      if (!m || Number(m.active) === 0) return res.status(404).json({ error: `Active medicine #${mid} not found.` });
+    }
+
+    const patient = await queryOne<{ patient_type: string; allergies: string | null }>(
+      'SELECT patient_type, allergies FROM patients WHERE id = ?',
+      [rx.patient_id]
+    );
+    const allergyConflicts = rawItems
+      .map((it) => medMap.get(Number(it.medicine_id))!.generic_name)
+      .filter((name) => findAllergyConflicts(patient?.allergies, name));
+    const cleanOverride = String(overrideAllergyReason || allergy_override_reason || '').trim();
+    if (allergyConflicts.length > 0 && cleanOverride.length < 5) {
+      return res.status(409).json({
+        error: `Allergy Warning (${patient?.allergies}): Provide clinical override reason (min 5 chars).`,
+        allergyConflicts,
+      });
+    }
+
+    await withTransaction(async () => {
+      await execute(
+        'UPDATE prescriptions SET notes = ?, allergy_override_reason = ?, updated_at = ? WHERE id = ?',
+        [notes || null, allergyConflicts.length > 0 ? cleanOverride : null, nowSql(), rxId]
+      );
+      await execute('DELETE FROM prescription_items WHERE prescription_id = ?', [rxId]);
+      for (const it of rawItems) {
+        const med = medMap.get(Number(it.medicine_id))!;
+        const qty = Math.max(1, Math.floor(Number(it.quantity)));
+        const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(med.unit_price || 0);
+        await execute(
+          `INSERT INTO prescription_items (
+            prescription_id, medicine_id, dosage, frequency, duration_days, quantity, selected_qty,
+            external_qty, unit_price, route, instructions, start_at, prn_condition, stop_review_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+          [
+            rxId,
+            med.id,
+            String(it.dosage).trim(),
+            String(it.frequency).trim(),
+            Math.max(1, Math.floor(Number(it.duration_days || 5))),
+            qty,
+            qty,
+            unitPrice,
+            String(it.route || 'Oral').trim(),
+            it.instructions ? String(it.instructions).trim() : null,
+            it.start_at ? String(it.start_at).trim() : null,
+            it.prn_condition ? String(it.prn_condition).trim() : null,
+            it.stop_review_at ? String(it.stop_review_at).trim() : null,
+          ]
+        );
+      }
+      await writeAuditLog({
+        user: req.user,
+        action: 'prescription.update',
+        entityType: 'prescription',
+        entityId: rxId,
+        patientId: rx.patient_id,
+        after: { itemCount: rawItems.length },
+        req,
+      });
+    });
+
+    broadcastClinicEvent('pharmacy:updated', { prescriptionId: rxId });
+    res.json({ ok: true });
   }
+);
 
-  await execute(
-    "UPDATE visits SET workflow_stage = CASE WHEN workflow_stage = 'awaiting_diagnostics' THEN workflow_stage ELSE 'awaiting_pharmacy' END WHERE id = ?",
-    [visitId]
-  );
+router.post(
+  '/prescriptions/:id/cancel',
+  requireAuth,
+  authorize(['prescription.create', 'pharmacy.dispense']),
+  async (req: AuthRequest, res: Response) => {
+    const rxId = Number(req.params.id);
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 5) {
+      return res.status(400).json({ error: 'A cancellation reason (min 5 characters) is required.' });
+    }
 
-  await createNotification({
-    targetRole: 'PHA',
-    title: 'e-Prescription Stock Check Required',
-    message: `New Rx #${rxRes.insertId} (${normalizedItems.length} item${normalizedItems.length > 1 ? 's' : ''}) awaiting pharmacy stock confirmation.`,
-    severity: allergyConflicts.length > 0 ? 'warning' : 'info',
-    entityType: 'prescription',
-    entityId: rxRes.insertId,
-  });
+    const result = await withTransaction(async () => {
+      const rx = await queryOne<{ id: number; patient_id: number; doctor_id: number; visit_id: number | null; status: string }>(
+        'SELECT id, patient_id, doctor_id, visit_id, status FROM prescriptions WHERE id = ?',
+        [rxId]
+      );
+      if (!rx) return { ok: false as const, error: 'Prescription not found.', httpStatus: 404 };
+      if (isDoctorOnly(req.user!) && Number(rx.doctor_id) !== req.user!.id) {
+        return { ok: false as const, error: 'Access denied: cannot cancel another clinician prescription.', httpStatus: 403 };
+      }
+      if (['cancelled', 'discontinued', 'dispensed'].includes(rx.status)) {
+        return { ok: false as const, error: `Prescription is already '${rx.status}'.`, httpStatus: 409 };
+      }
 
-  await writeAuditLog({
-    user: req.user,
-    action: 'prescription.create',
-    entityType: 'prescription',
-    entityId: rxRes.insertId,
-    patientId: visit.patient_id,
-    reason: allergyConflicts.length > 0 ? cleanOverrideReason : null,
-    after: {
-      itemCount: normalizedItems.length,
-      medicines: normalizedItems.map((it) => ({ name: medMap.get(Number(it.medicine_id))!.generic_name, quantity: Number(it.quantity) })),
-      allergyConflicts,
-      status: 'awaiting_stock_check',
-    },
-    req,
-  });
+      const dispCheck = await queryOne<{ tot: number }>('SELECT COALESCE(SUM(dispensed_qty), 0) AS tot FROM prescription_items WHERE prescription_id = ?', [rxId]);
+      if (Number(dispCheck?.tot || 0) > 0) {
+        return {
+          ok: false as const,
+          error: 'Items have already been partially dispensed. Use Discontinue to stop remaining therapy instead of cancelling.',
+          httpStatus: 409,
+        };
+      }
 
-  broadcastClinicEvent('pharmacy:updated', { visitId, prescriptionId: rxRes.insertId });
-  broadcastClinicEvent('visit:updated', { visitId });
-  res.status(201).json({ id: rxRes.insertId, status: 'awaiting_stock_check', patientAllergies: patient?.allergies });
-});
+      const paidSale = await queryOne<{ id: number }>(
+        "SELECT id FROM pharmacy_sales WHERE prescription_id = ? AND payment_status = 'paid' LIMIT 1",
+        [rxId]
+      );
+      if (paidSale) {
+        return {
+          ok: false as const,
+          error: 'Prescription already has a paid Pharmacy invoice. Use Discontinue or Pharmacy Return instead.',
+          httpStatus: 409,
+        };
+      }
+
+      const pendingSales = await query<{ id: number; invoice_id: number | null }>(
+        "SELECT id, invoice_id FROM pharmacy_sales WHERE prescription_id = ? AND payment_status != 'cancelled'",
+        [rxId]
+      );
+      for (const ps of pendingSales) {
+        await execute("UPDATE pharmacy_sales SET payment_status = 'cancelled', dispense_status = 'cancelled' WHERE id = ?", [ps.id]);
+        if (ps.invoice_id) {
+          await execute("UPDATE invoices SET status = 'voided' WHERE id = ? AND paid_amount <= 0", [ps.invoice_id]);
+        }
+      }
+      await execute("UPDATE prescription_items SET pending_billed_qty = 0, item_status = 'cancelled' WHERE prescription_id = ?", [rxId]);
+      await execute(
+        "UPDATE prescriptions SET status = 'cancelled', cancelled_at = ?, cancelled_by = ?, cancel_reason = ?, updated_at = ? WHERE id = ?",
+        [nowSql(), req.user!.id, reason, nowSql(), rxId]
+      );
+
+      // Stop linked MAR orders if any
+      const linkedOrders = await query<{ id: number }>('SELECT id FROM medication_orders WHERE prescription_id = ? AND status = \'active\'', [rxId]);
+      for (const lo of linkedOrders) {
+        await execute(
+          "UPDATE medication_orders SET status = 'stopped', stop_at = ?, discontinue_reason = ?, discontinued_by = ?, discontinued_at = ? WHERE id = ?",
+          [nowSql(), reason, req.user!.id, nowSql(), lo.id]
+        );
+        await execute(
+          "UPDATE medication_administrations SET status = 'withheld', reason_not_given = ? WHERE medication_order_id = ? AND status = 'due'",
+          [`Rx Cancelled: ${reason}`, lo.id]
+        );
+      }
+
+      await writeAuditLog({
+        user: req.user,
+        action: 'prescription.cancel',
+        entityType: 'prescription',
+        entityId: rxId,
+        patientId: rx.patient_id,
+        reason,
+        after: { status: 'cancelled' },
+        req,
+      });
+
+      return { ok: true as const, visitId: rx.visit_id };
+    });
+
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('pharmacy:updated', { prescriptionId: rxId, visitId: result.visitId });
+    res.json({ ok: true, status: 'cancelled' });
+  }
+);
+
+router.post(
+  '/prescriptions/:id/discontinue',
+  requireAuth,
+  authorize('prescription.create'),
+  async (req: AuthRequest, res: Response) => {
+    const rxId = Number(req.params.id);
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 5) {
+      return res.status(400).json({ error: 'A clinical discontinuation reason (min 5 characters) is required.' });
+    }
+
+    const result = await withTransaction(async () => {
+      const rx = await queryOne<{ id: number; patient_id: number; doctor_id: number; visit_id: number | null; admission_id: number | null; status: string }>(
+        'SELECT id, patient_id, doctor_id, visit_id, admission_id, status FROM prescriptions WHERE id = ?',
+        [rxId]
+      );
+      if (!rx) return { ok: false as const, error: 'Prescription not found.', httpStatus: 404 };
+      if (isDoctorOnly(req.user!) && Number(rx.doctor_id) !== req.user!.id) {
+        const access = await assertPatientAccess(req.user!, rx.patient_id);
+        if (!access.allowed) return { ok: false as const, error: 'Access denied: cannot discontinue another clinician prescription.', httpStatus: 403 };
+      }
+      if (['cancelled', 'discontinued'].includes(rx.status)) {
+        return { ok: false as const, error: `Prescription is already '${rx.status}'.`, httpStatus: 409 };
+      }
+
+      const ts = nowSql();
+      await execute(
+        "UPDATE prescriptions SET status = 'discontinued', discontinued_at = ?, discontinued_by = ?, discontinue_reason = ?, updated_at = ? WHERE id = ?",
+        [ts, req.user!.id, reason, ts, rxId]
+      );
+      await execute(
+        "UPDATE prescription_items SET discontinued_at = ?, discontinue_reason = ?, item_status = CASE WHEN dispensed_qty > 0 THEN item_status ELSE 'discontinued' END WHERE prescription_id = ?",
+        [ts, reason, rxId]
+      );
+
+      // Cancel unpaid pending sales if any
+      const unpaidSales = await query<{ id: number; invoice_id: number | null }>(
+        "SELECT id, invoice_id FROM pharmacy_sales WHERE prescription_id = ? AND payment_status = 'pending_payment'",
+        [rxId]
+      );
+      for (const ps of unpaidSales) {
+        await execute("UPDATE pharmacy_sales SET payment_status = 'cancelled', dispense_status = 'cancelled' WHERE id = ?", [ps.id]);
+        if (ps.invoice_id) await execute("UPDATE invoices SET status = 'voided' WHERE id = ? AND paid_amount <= 0", [ps.invoice_id]);
+      }
+      await execute('UPDATE prescription_items SET pending_billed_qty = 0 WHERE prescription_id = ?', [rxId]);
+
+      // Stop linked IPD MAR orders & void future due doses
+      const linkedOrders = await query<{ id: number }>("SELECT id FROM medication_orders WHERE prescription_id = ? AND status = 'active'", [rxId]);
+      for (const lo of linkedOrders) {
+        await execute(
+          "UPDATE medication_orders SET status = 'stopped', stop_at = ?, discontinue_reason = ?, discontinued_by = ?, discontinued_at = ? WHERE id = ?",
+          [ts, reason, req.user!.id, ts, lo.id]
+        );
+        await execute(
+          "UPDATE medication_administrations SET status = 'withheld', reason_not_given = ? WHERE medication_order_id = ? AND status = 'due'",
+          [`Discontinued: ${reason}`, lo.id]
+        );
+      }
+
+      await writeAuditLog({
+        user: req.user,
+        action: 'prescription.discontinue',
+        entityType: 'prescription',
+        entityId: rxId,
+        patientId: rx.patient_id,
+        reason,
+        after: { status: 'discontinued', admissionId: rx.admission_id },
+        req,
+      });
+
+      return { ok: true as const, visitId: rx.visit_id, admissionId: rx.admission_id };
+    });
+
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('pharmacy:updated', { prescriptionId: rxId, visitId: result.visitId, admissionId: result.admissionId });
+    res.json({ ok: true, status: 'discontinued' });
+  }
+);
 
 router.post(
   '/visits/:id/nursing-procedures',
@@ -5140,18 +6626,23 @@ router.get('/lab/orders', requireAuth, requirePermission('lab.order.read'), asyn
   const orders = await query(
     `SELECT lo.*, lt.code AS test_code, lt.name AS test_name, lt.sample_type, lt.unit, lt.reference_range, lt.analyte_template_json,
             p.mrn, p.first_name, p.last_name, p.patient_type, v.triage_priority, v.visit_number, v.doctor_id,
+            adm.admission_number, w.name AS ward_name, b.room_number, b.bed_number,
             i.invoice_number, i.status AS invoice_status,
             u_ent.full_name AS entered_by_name, u_ver.full_name AS verified_by_name
      FROM lab_orders lo
      INNER JOIN lab_tests lt ON lt.id = lo.test_id
      INNER JOIN patients p ON p.id = lo.patient_id
-     INNER JOIN visits v ON v.id = lo.visit_id
+     LEFT JOIN visits v ON v.id = lo.visit_id
+     LEFT JOIN admissions adm ON adm.id = lo.admission_id
+     LEFT JOIN wards w ON w.id = adm.ward_id
+     LEFT JOIN beds b ON b.id = adm.bed_id
      LEFT JOIN invoices i ON i.id = lo.invoice_id
      LEFT JOIN users u_ent ON u_ent.id = lo.entered_by
      LEFT JOIN users u_ver ON u_ver.id = lo.verified_by
-     ${doctorScoped ? "WHERE (v.doctor_id = ? OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.visit_id = v.id AND da.doctor_id = ? AND da.status = 'active'))" : ''}
-     ORDER BY CASE v.triage_priority WHEN 'emergency' THEN 1 WHEN 'urgent' THEN 2 ELSE 3 END, lo.id DESC LIMIT 60`,
-    doctorScoped ? [req.user!.id, req.user!.id] : []
+     ${doctorScoped ? "WHERE (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.visit_id = v.id AND da.doctor_id = ? AND da.status = 'active'))" : ''}
+     ORDER BY CASE COALESCE(lo.urgency, 'routine') WHEN 'STAT' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+              CASE v.triage_priority WHEN 'emergency' THEN 1 WHEN 'urgent' THEN 2 ELSE 3 END, lo.id DESC LIMIT 80`,
+    doctorScoped ? [req.user!.id, req.user!.id, req.user!.id, req.user!.id] : []
   );
   res.json({ orders, isDoctorScoped: doctorScoped });
 });
@@ -5160,7 +6651,8 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
   const id = Number(req.params.id);
   const order = await queryOne<{
     id: number;
-    visit_id: number;
+    visit_id: number | null;
+    admission_id: number | null;
     patient_id: number;
     status: string;
     invoice_id: number | null;
@@ -5173,10 +6665,17 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
     return res.status(409).json({ error: 'Cancelled lab order cannot be modified.' });
   }
 
-  const visit = await queryOne<{ triage_priority: string; doctor_id: number | null }>(
-    'SELECT triage_priority, doctor_id FROM visits WHERE id = ?',
-    [order.visit_id]
-  );
+  const visit = order.visit_id
+    ? await queryOne<{ triage_priority: string; doctor_id: number | null }>('SELECT triage_priority, doctor_id FROM visits WHERE id = ?', [order.visit_id])
+    : null;
+  const admInfo = order.admission_id
+    ? await queryOne<{ admitting_doctor_id: number; attending_doctor_id: number | null; acuity_level: string }>(
+        'SELECT admitting_doctor_id, attending_doctor_id, acuity_level FROM admissions WHERE id = ?',
+        [order.admission_id]
+      )
+    : null;
+  const orderDoctorId = visit?.doctor_id ?? admInfo?.attending_doctor_id ?? admInfo?.admitting_doctor_id ?? null;
+  const isEmergency = visit?.triage_priority === 'emergency' || admInfo?.acuity_level === 'critical';
   const { action, result_value, abnormal_flag, result_notes, rejection_reason, amend_reason, bypass_payment_gate, panel_results } = req.body || {};
 
   if (action === 'ack_critical') {
@@ -5187,11 +6686,14 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
       return res.status(409).json({ error: `Cannot acknowledge critical result while lab order is '${order.status}'.` });
     }
     if (isDoctorOnly(req.user!)) {
-      const activeAssign = await queryOne<{ id: number }>(
-        "SELECT id FROM doctor_assignments WHERE visit_id = ? AND doctor_id = ? AND status = 'active' LIMIT 1",
-        [order.visit_id, req.user!.id]
-      ).catch(() => null);
-      if (Number(visit?.doctor_id) !== req.user!.id && !activeAssign) {
+      const activeAssign = order.visit_id
+        ? await queryOne<{ id: number }>(
+            "SELECT id FROM doctor_assignments WHERE visit_id = ? AND doctor_id = ? AND status = 'active' LIMIT 1",
+            [order.visit_id, req.user!.id]
+          ).catch(() => null)
+        : null;
+      const isAdmOwner = admInfo && (Number(admInfo.admitting_doctor_id) === req.user!.id || Number(admInfo.attending_doctor_id || 0) === req.user!.id);
+      if (Number(visit?.doctor_id) !== req.user!.id && !activeAssign && !isAdmOwner) {
         const access = await assertPatientAccess(req.user!, order.patient_id);
         if (!access.allowed) {
           return res.status(403).json({ error: 'Access denied: lab order belongs to another clinician.' });
@@ -5207,7 +6709,7 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
       patientId: order.patient_id,
       req,
     });
-    broadcastClinicEvent('lab:updated', { visitId: order.visit_id, orderId: id });
+    broadcastClinicEvent('lab:updated', { visitId: order.visit_id, admissionId: order.admission_id, orderId: id });
     return res.json({ ok: true });
   }
 
@@ -5219,7 +6721,7 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
     if (isUnpaidSelfPay) {
       const bypassCheck = canBypassPaymentGate(
         req.user!,
-        visit?.triage_priority === 'emergency',
+        isEmergency,
         bypass_payment_gate,
         req.body?.bypass_reason
       );
@@ -5382,25 +6884,28 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
       id,
     ]);
 
-    const remLab = await queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM lab_orders WHERE visit_id = ? AND status IN ('ordered','collected','resulted')",
-      [order.visit_id]
-    );
-    const remImg = await queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM imaging_orders WHERE visit_id = ? AND status IN ('ordered','scheduled','performed','reported_draft')",
-      [order.visit_id]
-    );
-    const allDiagDone = Number(remLab?.cnt || 0) === 0 && Number(remImg?.cnt || 0) === 0;
-    if (allDiagDone) {
-      await execute(
-        "UPDATE visits SET workflow_stage = 'results_ready', status = CASE WHEN status = 'closed' THEN status ELSE 'in_consultation' END WHERE id = ?",
+    let allDiagDone = false;
+    if (order.visit_id) {
+      const remLab = await queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM lab_orders WHERE visit_id = ? AND status IN ('ordered','collected','resulted')",
         [order.visit_id]
       );
+      const remImg = await queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM imaging_orders WHERE visit_id = ? AND status IN ('ordered','scheduled','performed','reported_draft')",
+        [order.visit_id]
+      );
+      allDiagDone = Number(remLab?.cnt || 0) === 0 && Number(remImg?.cnt || 0) === 0;
+      if (allDiagDone) {
+        await execute(
+          "UPDATE visits SET workflow_stage = 'results_ready', status = CASE WHEN status = 'closed' THEN status ELSE 'in_consultation' END WHERE id = ?",
+          [order.visit_id]
+        );
+      }
     }
 
     await createNotification({
       targetRole: 'DOC',
-      targetUserId: visit?.doctor_id ?? null,
+      targetUserId: orderDoctorId,
       title: order.abnormal_flag === 'critical' ? 'CRITICAL Lab Result Released' : allDiagDone ? 'Results Ready — Lab Verified' : 'Lab Result Verified',
       message: `Lab order #${id} verified (${order.result_value}).${allDiagDone ? ' Patient ready for Doctor review.' : ''}`,
       severity: order.abnormal_flag === 'critical' ? 'critical' : 'info',
@@ -5416,8 +6921,8 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
       after: { resultsReady: allDiagDone },
       req,
     });
-    broadcastClinicEvent('lab:updated', { visitId: order.visit_id, orderId: id });
-    broadcastClinicEvent('visit:updated', { visitId: order.visit_id, resultsReady: allDiagDone });
+    broadcastClinicEvent('lab:updated', { visitId: order.visit_id, admissionId: order.admission_id, orderId: id });
+    if (order.visit_id) broadcastClinicEvent('visit:updated', { visitId: order.visit_id, resultsReady: allDiagDone });
     return res.json({ ok: true, resultsReady: allDiagDone });
   }
 
@@ -5467,16 +6972,20 @@ router.get('/imaging/orders', requireAuth, requirePermission('imaging.order.read
     `SELECT io.*, ic.code AS exam_code, ic.name AS exam_name, ic.modality, ic.body_region,
             p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.patient_type,
             v.visit_number, v.doctor_id,
+            adm.admission_number, w.name AS ward_name, b.room_number, b.bed_number,
             i.invoice_number, i.status AS invoice_status,
             (SELECT COUNT(*) FROM imaging_attachments ia WHERE ia.imaging_order_id = io.id) AS attachment_count
      FROM imaging_orders io
      INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id
      INNER JOIN patients p ON p.id = io.patient_id
      LEFT JOIN visits v ON v.id = io.visit_id
+     LEFT JOIN admissions adm ON adm.id = io.admission_id
+     LEFT JOIN wards w ON w.id = adm.ward_id
+     LEFT JOIN beds b ON b.id = adm.bed_id
      LEFT JOIN invoices i ON i.id = io.invoice_id
-     ${doctorScoped ? "WHERE (v.doctor_id = ? OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.visit_id = v.id AND da.doctor_id = ? AND da.status = 'active'))" : ''}
-     ORDER BY io.id DESC LIMIT 60`,
-    doctorScoped ? [req.user!.id, req.user!.id] : []
+     ${doctorScoped ? "WHERE (v.doctor_id = ? OR adm.admitting_doctor_id = ? OR adm.attending_doctor_id = ? OR EXISTS (SELECT 1 FROM doctor_assignments da WHERE da.visit_id = v.id AND da.doctor_id = ? AND da.status = 'active'))" : ''}
+     ORDER BY CASE COALESCE(io.urgency, 'routine') WHEN 'STAT' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END, io.id DESC LIMIT 80`,
+    doctorScoped ? [req.user!.id, req.user!.id, req.user!.id, req.user!.id] : []
   );
   res.json({ orders, isDoctorScoped: doctorScoped });
 });
@@ -5484,8 +6993,19 @@ router.get('/imaging/orders', requireAuth, requirePermission('imaging.order.read
 router.get('/imaging/orders/:id/attachments', requireAuth, requirePermission('imaging.order.read', 'visit.read'), async (req: AuthRequest, res: Response) => {
   const orderId = Number(req.params.id);
   if (isDoctorOnly(req.user!)) {
-    const ord = await queryOne<{ visit_id: number | null; patient_id: number; doctor_id: number | null }>(
-      `SELECT io.visit_id, io.patient_id, v.doctor_id FROM imaging_orders io LEFT JOIN visits v ON v.id = io.visit_id WHERE io.id = ?`,
+    const ord = await queryOne<{
+      visit_id: number | null;
+      admission_id: number | null;
+      patient_id: number;
+      doctor_id: number | null;
+      admitting_doctor_id: number | null;
+      attending_doctor_id: number | null;
+    }>(
+      `SELECT io.visit_id, io.admission_id, io.patient_id, v.doctor_id, adm.admitting_doctor_id, adm.attending_doctor_id
+       FROM imaging_orders io
+       LEFT JOIN visits v ON v.id = io.visit_id
+       LEFT JOIN admissions adm ON adm.id = io.admission_id
+       WHERE io.id = ?`,
       [orderId]
     );
     if (!ord) return res.status(404).json({ error: 'Imaging order not found' });
@@ -5495,7 +7015,8 @@ router.get('/imaging/orders/:id/attachments', requireAuth, requirePermission('im
           [ord.visit_id, req.user!.id]
         ).catch(() => null)
       : null;
-    if (Number(ord.doctor_id) !== req.user!.id && !activeAssign) {
+    const isAdmOwner = Number(ord.admitting_doctor_id || 0) === req.user!.id || Number(ord.attending_doctor_id || 0) === req.user!.id;
+    if (Number(ord.doctor_id) !== req.user!.id && !activeAssign && !isAdmOwner) {
       const access = await assertPatientAccess(req.user!, ord.patient_id);
       if (!access.allowed) {
         return res.status(403).json({ error: 'Access denied: imaging order belongs to another clinician.' });
@@ -5574,13 +7095,23 @@ router.post('/imaging/orders/:id/attachments', requireAuth, requirePermission('i
 
 router.patch('/imaging/orders/:id', requireAuth, requirePermission('imaging.exam.perform', 'imaging.report.finalise'), async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
-  const order = await queryOne<{ id: number; visit_id: number; patient_id: number; catalog_id: number; invoice_id: number | null; status: string }>(
+  const order = await queryOne<{ id: number; visit_id: number | null; admission_id: number | null; patient_id: number; catalog_id: number; invoice_id: number | null; status: string }>(
     'SELECT * FROM imaging_orders WHERE id = ?',
     [id]
   );
   if (!order) return res.status(404).json({ error: 'Imaging order not found' });
 
-  const visit = await queryOne<{ triage_priority: string }>('SELECT triage_priority FROM visits WHERE id = ?', [order.visit_id]);
+  const visit = order.visit_id
+    ? await queryOne<{ triage_priority: string; doctor_id: number | null }>('SELECT triage_priority, doctor_id FROM visits WHERE id = ?', [order.visit_id])
+    : null;
+  const admInfo = order.admission_id
+    ? await queryOne<{ admitting_doctor_id: number; attending_doctor_id: number | null; acuity_level: string }>(
+        'SELECT admitting_doctor_id, attending_doctor_id, acuity_level FROM admissions WHERE id = ?',
+        [order.admission_id]
+      )
+    : null;
+  const isEmergency = visit?.triage_priority === 'emergency' || admInfo?.acuity_level === 'critical';
+  const orderDoctorId = visit?.doctor_id ?? admInfo?.attending_doctor_id ?? admInfo?.admitting_doctor_id ?? null;
   const { action, pregnancy_checked, exam_notes, findings, impression, addendum, repeat_reason, bypass_payment_gate, bypass_reason } = req.body || {};
 
   if (order.invoice_id) {
@@ -5590,7 +7121,7 @@ router.patch('/imaging/orders/:id', requireAuth, requirePermission('imaging.exam
     if (inv && inv.payer_type === 'self-pay' && inv.status !== 'paid') {
       const bypassCheck = canBypassPaymentGate(
         req.user!,
-        visit?.triage_priority === 'emergency',
+        isEmergency,
         bypass_payment_gate,
         bypass_reason
       );
@@ -5691,26 +7222,28 @@ router.patch('/imaging/orders/:id', requireAuth, requirePermission('imaging.exam
       [findings.trim(), impression.trim(), req.user!.id, nowSql(), id]
     );
 
-    const remLab = await queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM lab_orders WHERE visit_id = ? AND status IN ('ordered','collected','resulted')",
-      [order.visit_id]
-    );
-    const remImg = await queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM imaging_orders WHERE visit_id = ? AND status IN ('ordered','scheduled','performed','reported_draft')",
-      [order.visit_id]
-    );
-    const allDiagDone = Number(remLab?.cnt || 0) === 0 && Number(remImg?.cnt || 0) === 0;
-    if (allDiagDone) {
-      await execute(
-        "UPDATE visits SET workflow_stage = 'results_ready', status = CASE WHEN status = 'closed' THEN status ELSE 'in_consultation' END WHERE id = ?",
+    let allDiagDone = false;
+    if (order.visit_id) {
+      const remLab = await queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM lab_orders WHERE visit_id = ? AND status IN ('ordered','collected','resulted')",
         [order.visit_id]
       );
+      const remImg = await queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM imaging_orders WHERE visit_id = ? AND status IN ('ordered','scheduled','performed','reported_draft')",
+        [order.visit_id]
+      );
+      allDiagDone = Number(remLab?.cnt || 0) === 0 && Number(remImg?.cnt || 0) === 0;
+      if (allDiagDone) {
+        await execute(
+          "UPDATE visits SET workflow_stage = 'results_ready', status = CASE WHEN status = 'closed' THEN status ELSE 'in_consultation' END WHERE id = ?",
+          [order.visit_id]
+        );
+      }
     }
 
-    const imgVisit = await queryOne<{ doctor_id: number | null }>('SELECT doctor_id FROM visits WHERE id = ?', [order.visit_id]);
     await createNotification({
       targetRole: 'DOC',
-      targetUserId: imgVisit?.doctor_id ?? null,
+      targetUserId: orderDoctorId,
       title: allDiagDone ? 'Results Ready — Imaging Finalised' : 'Imaging Report Finalised',
       message: `Imaging order #${id} report is finalised and ready for review.`,
       severity: 'info',
@@ -5726,8 +7259,8 @@ router.patch('/imaging/orders/:id', requireAuth, requirePermission('imaging.exam
       after: { impression: impression.trim(), resultsReady: allDiagDone },
       req,
     });
-    broadcastClinicEvent('imaging:updated', { visitId: order.visit_id, orderId: id });
-    broadcastClinicEvent('visit:updated', { visitId: order.visit_id, resultsReady: allDiagDone });
+    broadcastClinicEvent('imaging:updated', { visitId: order.visit_id, admissionId: order.admission_id, orderId: id });
+    if (order.visit_id) broadcastClinicEvent('visit:updated', { visitId: order.visit_id, resultsReady: allDiagDone });
     return res.json({ ok: true, resultsReady: allDiagDone });
   }
 
@@ -5758,12 +7291,16 @@ router.get('/lab/orders/:id/report', requireAuth, requirePermission('lab.order.r
   const report = await queryOne<Record<string, unknown>>(
     `SELECT lo.*, lt.code AS test_code, lt.name AS test_name, lt.sample_type, lt.unit, lt.reference_range,
             p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.phone,
-            v.visit_number, v.doctor_id, u_ord.full_name AS ordered_by_name,
-            u_ent.full_name AS entered_by_name, u_ver.full_name AS verified_by_name
+            v.visit_number, v.doctor_id,
+            adm.admission_number, adm.admitting_doctor_id, adm.attending_doctor_id, w.name AS ward_name, b.room_number, b.bed_number,
+            u_ord.full_name AS ordered_by_name, u_ent.full_name AS entered_by_name, u_ver.full_name AS verified_by_name
      FROM lab_orders lo
      INNER JOIN lab_tests lt ON lt.id = lo.test_id
      INNER JOIN patients p ON p.id = lo.patient_id
-     INNER JOIN visits v ON v.id = lo.visit_id
+     LEFT JOIN visits v ON v.id = lo.visit_id
+     LEFT JOIN admissions adm ON adm.id = lo.admission_id
+     LEFT JOIN wards w ON w.id = adm.ward_id
+     LEFT JOIN beds b ON b.id = adm.bed_id
      LEFT JOIN users u_ord ON u_ord.id = lo.ordered_by
      LEFT JOIN users u_ent ON u_ent.id = lo.entered_by
      LEFT JOIN users u_ver ON u_ver.id = lo.verified_by
@@ -5771,7 +7308,9 @@ router.get('/lab/orders/:id/report', requireAuth, requirePermission('lab.order.r
     [id]
   );
   if (!report) return res.status(404).json({ error: 'Lab order not found' });
-  if (isDoctorOnly(req.user!) && Number(report.doctor_id) !== req.user!.id) {
+  const isAdmOwner =
+    Number(report.admitting_doctor_id || 0) === req.user!.id || Number(report.attending_doctor_id || 0) === req.user!.id;
+  if (isDoctorOnly(req.user!) && Number(report.doctor_id) !== req.user!.id && !isAdmOwner) {
     const activeAssign = report.visit_id
       ? await queryOne<{ id: number }>(
           "SELECT id FROM doctor_assignments WHERE visit_id = ? AND doctor_id = ? AND status = 'active' LIMIT 1",
@@ -5793,12 +7332,16 @@ router.get('/imaging/orders/:id/report', requireAuth, requirePermission('imaging
   const report = await queryOne<Record<string, unknown>>(
     `SELECT io.*, ic.code AS exam_code, ic.name AS exam_name, ic.modality, ic.body_region,
             p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth,
-            v.visit_number, v.doctor_id, u_ord.full_name AS ordered_by_name,
-            u_perf.full_name AS performed_by_name, u_rep.full_name AS reported_by_name
+            v.visit_number, v.doctor_id,
+            adm.admission_number, adm.admitting_doctor_id, adm.attending_doctor_id, w.name AS ward_name, b.room_number, b.bed_number,
+            u_ord.full_name AS ordered_by_name, u_perf.full_name AS performed_by_name, u_rep.full_name AS reported_by_name
      FROM imaging_orders io
      INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id
      INNER JOIN patients p ON p.id = io.patient_id
-     INNER JOIN visits v ON v.id = io.visit_id
+     LEFT JOIN visits v ON v.id = io.visit_id
+     LEFT JOIN admissions adm ON adm.id = io.admission_id
+     LEFT JOIN wards w ON w.id = adm.ward_id
+     LEFT JOIN beds b ON b.id = adm.bed_id
      LEFT JOIN users u_ord ON u_ord.id = io.ordered_by
      LEFT JOIN users u_perf ON u_perf.id = io.performed_by
      LEFT JOIN users u_rep ON u_rep.id = io.reported_by
@@ -5806,7 +7349,9 @@ router.get('/imaging/orders/:id/report', requireAuth, requirePermission('imaging
     [id]
   );
   if (!report) return res.status(404).json({ error: 'Imaging order not found' });
-  if (isDoctorOnly(req.user!) && Number(report.doctor_id) !== req.user!.id) {
+  const isAdmOwner =
+    Number(report.admitting_doctor_id || 0) === req.user!.id || Number(report.attending_doctor_id || 0) === req.user!.id;
+  if (isDoctorOnly(req.user!) && Number(report.doctor_id) !== req.user!.id && !isAdmOwner) {
     const activeAssign = report.visit_id
       ? await queryOne<{ id: number }>(
           "SELECT id FROM doctor_assignments WHERE visit_id = ? AND doctor_id = ? AND status = 'active' LIMIT 1",
@@ -5824,515 +7369,9 @@ router.get('/imaging/orders/:id/report', requireAuth, requirePermission('imaging
 });
 
 // ---------------------------------------------------------------------------
-// PHARMACY DISPENSING (Batched Query + Multi-Batch FEFO + COGS + Partial)
+// PHARMACY MODULE ROUTER (Rx Multi-Round, Walk-In OTC, FEFO, Procurement, Returns, Reports)
 // ---------------------------------------------------------------------------
-router.get('/pharmacy/prescriptions', requireAuth, requirePermission('pharmacy.prescription.read'), async (req: AuthRequest, res: Response) => {
-  const doctorScoped = isDoctorOnly(req.user!);
-  const prescriptions = await query<Record<string, unknown>>(
-    `SELECT pr.*, p.mrn, p.first_name, p.last_name, p.allergies, p.patient_type,
-            u.full_name AS doctor_name, i.invoice_number, i.status AS invoice_status,
-            v.visit_number, v.workflow_stage, v.status AS visit_status, v.doctor_id AS visit_doctor_id
-     FROM prescriptions pr
-     INNER JOIN patients p ON p.id = pr.patient_id
-     INNER JOIN users u ON u.id = pr.doctor_id
-     LEFT JOIN visits v ON v.id = pr.visit_id
-     LEFT JOIN invoices i ON i.id = pr.invoice_id
-     ${doctorScoped ? 'WHERE (v.doctor_id = ? OR pr.doctor_id = ?)' : ''}
-     ORDER BY pr.id DESC LIMIT 60`,
-    doctorScoped ? [req.user!.id, req.user!.id] : []
-  );
-
-  if (prescriptions.length > 0) {
-    const rxIds = prescriptions.map((p) => p.id);
-    const ph = rxIds.map(() => '?').join(',');
-    const allItems = await query<Record<string, unknown>>(
-      `SELECT pi.*, m.code, m.generic_name, m.strength, m.form, m.stock_qty, m.unit_price AS catalog_unit_price, m.batch_number, m.expiry_date,
-              si.id AS store_item_id
-       FROM prescription_items pi
-       INNER JOIN medicines m ON m.id = pi.medicine_id
-       LEFT JOIN store_items si ON si.medicine_id = m.id
-       WHERE pi.prescription_id IN (${ph})`,
-      rxIds
-    );
-
-    const today = await getClinicToday();
-    const itemIds = [...new Set(allItems.map((i) => i.store_item_id).filter(Boolean))];
-    const batchesByItem = new Map<number, Array<{ id: number; batch_number: string; expiry_date: string; qty_on_hand: number }>>();
-    if (itemIds.length > 0) {
-      const bPh = itemIds.map(() => '?').join(',');
-      const batches = await query<{ id: number; item_id: number; batch_number: string; expiry_date: string; qty_on_hand: number }>(
-        `SELECT id, item_id, batch_number, expiry_date, qty_on_hand
-         FROM stock_batches
-         WHERE item_id IN (${bPh}) AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-         ORDER BY expiry_date ASC, id ASC`,
-        [...itemIds, today]
-      );
-      for (const b of batches) {
-        if (!batchesByItem.has(b.item_id)) batchesByItem.set(b.item_id, []);
-        batchesByItem.get(b.item_id)!.push({
-          id: b.id,
-          batch_number: b.batch_number,
-          expiry_date: b.expiry_date,
-          qty_on_hand: b.qty_on_hand,
-        });
-      }
-    }
-
-    const itemsByRx = new Map<number, Record<string, unknown>[]>();
-    for (const it of allItems) {
-      const storeItemId = Number(it.store_item_id || 0);
-      const batches = storeItemId ? batchesByItem.get(storeItemId) || [] : [];
-      it.fefo_batches = batches;
-      if (storeItemId) {
-        it.stock_qty = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
-      }
-      if (!it.unit_price && it.catalog_unit_price) {
-        it.unit_price = Number(it.catalog_unit_price);
-      }
-      const k = Number(it.prescription_id);
-      if (!itemsByRx.has(k)) itemsByRx.set(k, []);
-      itemsByRx.get(k)!.push(it);
-    }
-    for (const pr of prescriptions) {
-      pr.items = itemsByRx.get(Number(pr.id)) || [];
-    }
-  }
-
-  res.json({ prescriptions });
-});
-
-router.post('/pharmacy/prescriptions/:id/bill', requireAuth, requirePermission('pharmacy.dispense'), async (req: AuthRequest, res: Response) => {
-  const id = Number(req.params.id);
-  const { items: requestedItems } = req.body || {};
-  const settings = await getClinicSettings();
-  const today = await getClinicToday();
-
-  const result = await withTransaction(async () => {
-    const rx = await queryOne<{ id: number; visit_id: number; patient_id: number; invoice_id: number | null; status: string }>(
-      'SELECT * FROM prescriptions WHERE id = ?',
-      [id]
-    );
-    if (!rx) return { ok: false as const, error: 'Prescription not found', httpStatus: 404 };
-    if (rx.status !== 'awaiting_stock_check') {
-      return { ok: false as const, error: `Prescription cannot be billed in '${rx.status}' status.`, httpStatus: 409 };
-    }
-    const visit = rx.visit_id
-      ? await queryOne<{ status: string }>('SELECT status FROM visits WHERE id = ?', [rx.visit_id])
-      : null;
-    if (visit?.status === 'closed') {
-      return { ok: false as const, error: 'Cannot generate pharmacy bill for a closed visit.', httpStatus: 409 };
-    }
-
-    const patient = await queryOne<{ patient_type: string; payer_name: string | null }>(
-      'SELECT patient_type, payer_name FROM patients WHERE id = ?',
-      [rx.patient_id]
-    );
-    const items = await query<{
-      id: number;
-      medicine_id: number;
-      code: string;
-      generic_name: string;
-      strength: string;
-      quantity: number;
-      selected_qty: number | null;
-      unit_price: number;
-      med_unit_price: number;
-      stock_qty: number;
-      store_item_id: number | null;
-    }>(
-      `SELECT pi.id, pi.medicine_id, m.code, m.generic_name, m.strength, pi.quantity, pi.selected_qty,
-              pi.unit_price, m.unit_price AS med_unit_price, m.stock_qty, si.id AS store_item_id
-       FROM prescription_items pi
-       INNER JOIN medicines m ON m.id = pi.medicine_id
-       LEFT JOIN store_items si ON si.medicine_id = m.id
-       WHERE pi.prescription_id = ?`,
-      [id]
-    );
-    if (items.length === 0) return { ok: false as const, error: 'Prescription has no items.', httpStatus: 400 };
-
-    const selMap = new Map<number, number>();
-    if (Array.isArray(requestedItems)) {
-      for (const r of requestedItems) {
-        if (r?.item_id && r.selected_qty !== undefined && r.selected_qty !== null) {
-          selMap.set(Number(r.item_id), Math.max(0, Math.floor(Number(r.selected_qty))));
-        }
-      }
-    }
-
-    const billLines: Array<{ code: string; desc: string; qty: number; unitPrice: number; lineTotal: number }> = [];
-    let totalSelectedQty = 0;
-
-    for (const item of items) {
-      const requestedSel = selMap.has(item.id)
-        ? Math.min(Number(item.quantity), selMap.get(item.id)!)
-        : Number(item.selected_qty ?? item.quantity);
-
-      let avail = Number(item.stock_qty || 0);
-      if (item.store_item_id) {
-        const batches = await query<{ qty_on_hand: number }>(
-          `SELECT qty_on_hand FROM stock_batches
-           WHERE item_id = ? AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?`,
-          [item.store_item_id, today]
-        );
-        avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
-      }
-
-      if (requestedSel > avail) {
-        return {
-          ok: false as const,
-          error: `Selected quantity (${requestedSel}) exceeds available dispensary FEFO stock (${avail}) for ${item.generic_name}.`,
-          httpStatus: 409,
-        };
-      }
-
-      const externalQty = Math.max(0, Number(item.quantity) - requestedSel);
-      const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(item.unit_price || item.med_unit_price || 0);
-      await execute('UPDATE prescription_items SET selected_qty = ?, external_qty = ?, unit_price = ? WHERE id = ?', [
-        requestedSel,
-        externalQty,
-        unitPrice,
-        item.id,
-      ]);
-
-      totalSelectedQty += requestedSel;
-      if (requestedSel > 0) {
-        billLines.push({
-          code: item.code,
-          desc: `${item.generic_name} ${item.strength}`,
-          qty: requestedSel,
-          unitPrice,
-          lineTotal: Number((requestedSel * unitPrice).toFixed(2)),
-        });
-      }
-    }
-
-    if (totalSelectedQty === 0) {
-      await execute("UPDATE prescriptions SET status = 'dispensed' WHERE id = ?", [id]);
-      await writeAuditLog({
-        user: req.user,
-        action: 'pharmacy.bill.external_only',
-        entityType: 'prescription',
-        entityId: id,
-        patientId: rx.patient_id,
-        after: { status: 'dispensed', reason: 'All items marked for external purchase' },
-        req,
-      });
-      return { ok: true as const, status: 'dispensed', allExternal: true, invoiceNumber: null, visitId: rx.visit_id };
-    }
-
-    const subtotal = Number(billLines.reduce((s, l) => s + l.lineTotal, 0).toFixed(2));
-    const invNum = await nextSequence('INV');
-    const payerType = patient?.patient_type || 'self-pay';
-    const invStatus = payerType === 'insurance' || payerType === 'credit' ? 'credit_billed' : payerType === 'exempt' ? 'paid' : 'unpaid';
-
-    const invRes = await execute(
-      `INSERT INTO invoices (invoice_number, patient_id, visit_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-      [
-        invNum,
-        rx.patient_id,
-        rx.visit_id,
-        payerType,
-        patient?.payer_name || null,
-        subtotal,
-        subtotal,
-        invStatus === 'paid' ? subtotal : 0,
-        invStatus,
-        `Pharmacy Rx #${id} (${billLines.length} on-site item${billLines.length > 1 ? 's' : ''})`,
-        req.user!.id,
-      ]
-    );
-    for (const line of billLines) {
-      await execute(
-        'INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [invRes.insertId, line.code, line.desc, 'pharmacy', line.qty, line.unitPrice, line.lineTotal]
-      );
-    }
-
-    if (subtotal > 0 && payerType !== 'exempt') {
-      await postInvoiceAccrualJE({
-        invoiceId: invRes.insertId,
-        invoiceNumber: invNum,
-        payerType,
-        totalAmount: subtotal,
-        postedBy: req.user!.id,
-      });
-    }
-
-    const rxStatus = invStatus === 'paid' || invStatus === 'credit_billed' ? 'paid_ready_to_dispense' : 'pending_payment';
-    await execute('UPDATE prescriptions SET invoice_id = ?, status = ? WHERE id = ?', [invRes.insertId, rxStatus, id]);
-
-    await createNotification({
-      targetRole: rxStatus === 'pending_payment' ? 'CSH' : 'PHA',
-      title: rxStatus === 'pending_payment' ? 'Pharmacy Bill Ready at Cashier' : 'Paid - Ready to Dispense',
-      message:
-        rxStatus === 'pending_payment'
-          ? `Pharmacy invoice ${invNum} (${settings.currencySymbol}${subtotal.toFixed(2)}) awaiting payment.`
-          : `Prescription #${id} (${invNum}) cleared for dispensing.`,
-      severity: 'info',
-      entityType: 'prescription',
-      entityId: id,
-    });
-
-    await writeAuditLog({
-      user: req.user,
-      action: 'pharmacy.bill.create',
-      entityType: 'prescription',
-      entityId: id,
-      patientId: rx.patient_id,
-      after: { invoiceNumber: invNum, subtotal, rxStatus, itemCount: billLines.length },
-      req,
-    });
-
-    return {
-      ok: true as const,
-      status: rxStatus,
-      invoiceId: invRes.insertId,
-      invoiceNumber: invNum,
-      invoiceStatus: invStatus,
-      totalAmount: subtotal,
-      visitId: rx.visit_id,
-    };
-  });
-
-  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
-  broadcastClinicEvent('pharmacy:updated', { prescriptionId: id, visitId: result.visitId });
-  broadcastClinicEvent('visit:updated', { visitId: result.visitId });
-  res.status(201).json(result);
-});
-
-router.post('/pharmacy/dispense/:id', requireAuth, requirePermission('pharmacy.dispense'), async (req: AuthRequest, res: Response) => {
-  const id = Number(req.params.id);
-  const { overrideAllergyReason, bypass_payment_gate, complete_visit, items: requestedItems } = req.body || {};
-  const today = await getClinicToday();
-
-  const result = await withTransaction(async () => {
-    const rx = await queryOne<{ id: number; visit_id: number; patient_id: number; invoice_id: number | null; status: string }>(
-      'SELECT * FROM prescriptions WHERE id = ?',
-      [id]
-    );
-    if (!rx) return { ok: false as const, error: 'Prescription not found', httpStatus: 404 };
-    if (rx.status === 'cancelled') {
-      return { ok: false as const, error: 'Cancelled prescription cannot be dispensed.', httpStatus: 409 };
-    }
-    if (rx.status === 'dispensed') return { ok: false as const, error: 'Prescription already fully dispensed.', httpStatus: 409 };
-    if (rx.status === 'awaiting_stock_check') {
-      return {
-        ok: false as const,
-        error: 'Stock Check Required: Confirm available quantities and generate the Pharmacy Bill before dispensing.',
-        httpStatus: 409,
-      };
-    }
-    if (!['pending_payment', 'paid_ready_to_dispense', 'partially_dispensed', 'pending'].includes(rx.status)) {
-      return { ok: false as const, error: `Prescription cannot be dispensed in '${rx.status}' status.`, httpStatus: 409 };
-    }
-
-    const visit = await queryOne<{ triage_priority: string; status: string }>('SELECT triage_priority, status FROM visits WHERE id = ?', [
-      rx.visit_id,
-    ]);
-
-    if (rx.invoice_id) {
-      const inv = await queryOne<{ status: string; payer_type: string }>('SELECT status, payer_type FROM invoices WHERE id = ?', [
-        rx.invoice_id,
-      ]);
-      if (inv && inv.payer_type === 'self-pay' && inv.status !== 'paid') {
-        const bypassCheck = canBypassPaymentGate(
-          req.user!,
-          visit?.triage_priority === 'emergency',
-          bypass_payment_gate,
-          req.body?.bypass_reason
-        );
-        if (bypassCheck.allowed) {
-          await recordPaymentGateBypass({
-            visitId: rx.visit_id,
-            patientId: rx.patient_id,
-            entityType: 'prescription',
-            entityId: id,
-            user: req.user!,
-            reason: bypassCheck.reasonText,
-            req,
-          });
-        } else {
-          return {
-            ok: false as const,
-            error: 'Payment Gate: Self-pay prescription invoice must be paid at Cashier before dispensing.',
-            httpStatus: 402,
-          };
-        }
-      }
-    }
-
-    const patient = await queryOne<{ allergies: string | null }>('SELECT allergies FROM patients WHERE id = ?', [rx.patient_id]);
-    const items = await query<{
-      id: number;
-      medicine_id: number;
-      quantity: number;
-      selected_qty: number | null;
-      dispensed_qty: number;
-      generic_name: string;
-      stock_qty: number;
-      store_item_id: number | null;
-    }>(
-      `SELECT pi.id, pi.medicine_id, pi.quantity, pi.selected_qty, pi.dispensed_qty, m.generic_name, m.stock_qty, si.id AS store_item_id
-       FROM prescription_items pi
-       INNER JOIN medicines m ON m.id = pi.medicine_id
-       LEFT JOIN store_items si ON si.medicine_id = m.id
-       WHERE pi.prescription_id = ?`,
-      [id]
-    );
-
-    const requestedMap = new Map<number, number>();
-    if (Array.isArray(requestedItems)) {
-      for (const r of requestedItems) {
-        if (r?.item_id && Number(r.dispense_qty) >= 0) {
-          requestedMap.set(Number(r.item_id), Number(r.dispense_qty));
-        }
-      }
-    }
-
-    const batchAllocations: Array<{ medicine: string; qty: number; batches: Array<{ batch: string; expiry: string; taken: number }> }> = [];
-    let totalCogs = 0;
-
-    for (const item of items) {
-      const targetOnSiteQty = item.selected_qty !== null && item.selected_qty !== undefined ? Number(item.selected_qty) : Number(item.quantity);
-      const remainingToDispense = Math.max(0, targetOnSiteQty - Number(item.dispensed_qty || 0));
-      const qtyNow = requestedMap.has(item.id)
-        ? Math.min(remainingToDispense, Math.max(0, requestedMap.get(item.id)!))
-        : remainingToDispense;
-
-      if (qtyNow <= 0) continue;
-
-      const allergyConflict = findAllergyConflicts(patient?.allergies, item.generic_name);
-      if (allergyConflict && String(overrideAllergyReason || '').trim().length < 5) {
-        return {
-          ok: false as const,
-          error: `Allergy Safety Block: Patient has recorded allergy (${patient?.allergies}) conflicting with ${item.generic_name}. Provide a clinical override reason (min 5 chars) to dispense.`,
-          httpStatus: 422,
-        };
-      }
-
-      if (item.store_item_id) {
-        const activeBatches = await query<{ id: number; batch_number: string; expiry_date: string; qty_on_hand: number; unit_cost: number }>(
-          `SELECT id, batch_number, expiry_date, qty_on_hand, unit_cost
-           FROM stock_batches
-           WHERE item_id = ? AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-           ORDER BY expiry_date ASC, id ASC`,
-          [item.store_item_id, today]
-        );
-        const totalAvail = activeBatches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
-        if (totalAvail < qtyNow) {
-          return {
-            ok: false as const,
-            error: `Insufficient non-expired dispensary stock for ${item.generic_name} (available: ${totalAvail}, requested: ${qtyNow}). Request restock from Store or use partial dispense.`,
-            httpStatus: 409,
-          };
-        }
-
-        let need = qtyNow;
-        const usedBatches: Array<{ batch: string; expiry: string; taken: number }> = [];
-        for (const b of activeBatches) {
-          if (need <= 0) break;
-          const take = Math.min(need, Number(b.qty_on_hand));
-          const upd = await execute(
-            "UPDATE stock_batches SET qty_on_hand = qty_on_hand - ?, status = CASE WHEN qty_on_hand - ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ? AND qty_on_hand >= ?",
-            [take, take, b.id, take]
-          );
-          if (upd.affectedRows === 0) {
-            return { ok: false as const, error: `Concurrent stock update on batch ${b.batch_number}; retry.`, httpStatus: 409 };
-          }
-          const lineCost = Number((take * Number(b.unit_cost || 0)).toFixed(2));
-          totalCogs = Number((totalCogs + lineCost).toFixed(2));
-          await execute(
-            `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, created_by)
-             VALUES (?, ?, 'dispensary', 'dispense', ?, ?, ?, 'prescription', ?, ?)`,
-            [item.store_item_id, b.id, -take, Number(b.unit_cost || 0), lineCost, id, req.user!.id]
-          );
-          usedBatches.push({ batch: b.batch_number, expiry: b.expiry_date, taken: take });
-          need -= take;
-        }
-        await syncMedicineFromBatches(item.medicine_id);
-        batchAllocations.push({ medicine: item.generic_name, qty: qtyNow, batches: usedBatches });
-      } else {
-        const stockRes = await execute('UPDATE medicines SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?', [
-          qtyNow,
-          item.medicine_id,
-          qtyNow,
-        ]);
-        if (stockRes.affectedRows === 0) {
-          return {
-            ok: false as const,
-            error: `Insufficient dispensary stock for ${item.generic_name} (requested: ${qtyNow}).`,
-            httpStatus: 409,
-          };
-        }
-        batchAllocations.push({ medicine: item.generic_name, qty: qtyNow, batches: [] });
-      }
-
-      await execute('UPDATE prescription_items SET dispensed_qty = dispensed_qty + ? WHERE id = ?', [qtyNow, item.id]);
-    }
-
-    if (batchAllocations.length === 0) {
-      return { ok: false as const, error: 'Specify at least 1 unit to dispense.', httpStatus: 400 };
-    }
-
-    if (totalCogs > 0) {
-      await postJournalEntry({
-        sourceType: 'cogs',
-        sourceId: id,
-        description: `Pharmacy Dispense COGS Rx #${id}`,
-        postedBy: req.user!.id,
-        lines: [
-          { accountCode: '5010', debit: totalCogs, memo: `Rx #${id} COGS` },
-          { accountCode: '1200', credit: totalCogs, memo: 'Dispensary inventory consumed' },
-        ],
-      });
-    }
-
-    const updatedItems = await query<{ quantity: number; selected_qty: number | null; dispensed_qty: number }>(
-      'SELECT quantity, selected_qty, dispensed_qty FROM prescription_items WHERE prescription_id = ?',
-      [id]
-    );
-    const allComplete = updatedItems.every((ui) => {
-      const target = ui.selected_qty !== null && ui.selected_qty !== undefined ? Number(ui.selected_qty) : Number(ui.quantity);
-      return Number(ui.dispensed_qty) >= target;
-    });
-    const nextStatus = allComplete ? 'dispensed' : 'partial';
-
-    await execute(
-      'UPDATE prescriptions SET status = ?, dispensed_at = ?, dispensed_by = ?, allergy_override_reason = COALESCE(?, allergy_override_reason) WHERE id = ?',
-      [nextStatus, nowSql(), req.user!.id, overrideAllergyReason?.trim() || null, id]
-    );
-
-    let visitCompleted = false;
-    if (complete_visit && nextStatus === 'dispensed' && rx.visit_id && visit?.status !== 'closed') {
-      const closed = await closeVisit({ visitId: rx.visit_id, user: req.user!, req, forcePartialClose: false });
-      visitCompleted = closed.ok;
-    }
-
-    await writeAuditLog({
-      user: req.user,
-      action: allComplete ? 'pharmacy.dispense' : 'pharmacy.dispense.partial',
-      entityType: 'prescription',
-      entityId: id,
-      patientId: rx.patient_id,
-      after: { status: nextStatus, visitCompleted, totalCogs, fefoAllocations: batchAllocations },
-      reason: overrideAllergyReason || null,
-      req,
-    });
-
-    return { ok: true as const, status: nextStatus, visitCompleted, visitId: rx.visit_id, fefoAllocations: batchAllocations };
-  });
-
-  if (!result.ok) {
-    return res.status(result.httpStatus).json({ error: result.error });
-  }
-  broadcastClinicEvent('pharmacy:updated', { prescriptionId: id, visitId: result.visitId });
-  broadcastClinicEvent('visit:updated', { visitId: result.visitId });
-  if (result.visitCompleted) {
-    broadcastClinicEvent('queue:updated', { visitId: result.visitId });
-  }
-  res.json(result);
-});
+router.use('/pharmacy', createPharmacyRouter(pharmacyDeps));
 
 // ---------------------------------------------------------------------------
 // STORE & FEFO INVENTORY (Main Store, GRN, Requisitions, Expiry Quarantine)
@@ -6720,11 +7759,50 @@ router.post('/store/batches/:id/block', requireAuth, requirePermission('store.ex
 // ---------------------------------------------------------------------------
 router.get('/ipd/overview', requireAuth, requirePermission('ipd.admission.read'), async (req: AuthRequest, res: Response) => {
   const doctorScoped = isDoctorOnly(req.user!);
-  const [wards, beds, admissions, mar, deposits, admInvoices] = await Promise.all([
+  const wardFilter = req.query.ward_id ? Number(req.query.ward_id) : null;
+  const statusFilter = req.query.status ? String(req.query.status).trim() : null;
+  const bedStatusFilter = req.query.bed_status ? String(req.query.bed_status).trim() : null;
+  const acuityFilter = req.query.acuity ? String(req.query.acuity).trim() : null;
+  const search = req.query.q ? `%${String(req.query.q).trim().toLowerCase()}%` : null;
+
+  const admConditions: string[] = [];
+  const admParams: unknown[] = [];
+  if (doctorScoped) {
+    admConditions.push('(a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)');
+    admParams.push(req.user!.id, req.user!.id);
+  } else if (req.query.mine === 'true') {
+    admConditions.push('(a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)');
+    admParams.push(req.user!.id, req.user!.id);
+  }
+  if (wardFilter) {
+    admConditions.push('a.ward_id = ?');
+    admParams.push(wardFilter);
+  }
+  if (statusFilter && statusFilter !== 'all') {
+    admConditions.push('a.status = ?');
+    admParams.push(statusFilter);
+  }
+  if (bedStatusFilter && bedStatusFilter !== 'all') {
+    admConditions.push('b.status = ?');
+    admParams.push(bedStatusFilter);
+  }
+  if (acuityFilter && acuityFilter !== 'all') {
+    admConditions.push("COALESCE(a.acuity_level, 'stable') = ?");
+    admParams.push(acuityFilter);
+  }
+  if (search) {
+    admConditions.push(
+      "(LOWER(p.first_name || ' ' || p.last_name) LIKE ? OR LOWER(p.mrn) LIKE ? OR LOWER(a.admission_number) LIKE ? OR LOWER(COALESCE(b.bed_number, '')) LIKE ? OR LOWER(COALESCE(b.room_number, '')) LIKE ?)"
+    );
+    admParams.push(search, search, search, search, search);
+  }
+  const admWhere = admConditions.length > 0 ? `WHERE ${admConditions.join(' AND ')}` : '';
+
+  const [wards, beds, admissions, mar, deposits, admInvoices, doctors] = await Promise.all([
     query('SELECT * FROM wards ORDER BY id ASC'),
     query(
       `SELECT b.*, w.code AS ward_code, w.name AS ward_name, w.daily_tariff,
-              a.id AS admission_id, a.admission_number, p.mrn, p.first_name, p.last_name
+              a.id AS admission_id, a.admission_number, a.acuity_level, p.mrn, p.first_name, p.last_name
        FROM beds b
        INNER JOIN wards w ON w.id = b.ward_id
        LEFT JOIN admissions a ON a.bed_id = b.id AND a.status IN ('admitted','discharge_ordered','cleared')
@@ -6732,32 +7810,55 @@ router.get('/ipd/overview', requireAuth, requirePermission('ipd.admission.read')
        ORDER BY w.id ASC, b.bed_number ASC`
     ),
     query<Record<string, unknown>>(
-      `SELECT a.*, p.mrn, p.first_name, p.last_name, p.sex, p.allergies, p.patient_type,
-              w.name AS ward_name, w.daily_tariff, b.bed_number, u.full_name AS doctor_name
+      `SELECT a.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.allergies, p.chronic_conditions, p.patient_type,
+              w.name AS ward_name, w.daily_tariff, b.room_number, b.bed_number, b.status AS bed_status,
+              u_adm.full_name AS doctor_name,
+              COALESCE(u_att.full_name, u_adm.full_name) AS attending_doctor_name,
+              (SELECT COUNT(*) FROM medication_orders mo WHERE mo.admission_id = a.id AND mo.status = 'active') AS active_med_count,
+              (SELECT wr.created_at FROM ward_rounds wr WHERE wr.admission_id = a.id ORDER BY wr.id DESC LIMIT 1) AS last_round_at,
+              (SELECT wr.condition_status FROM ward_rounds wr WHERE wr.admission_id = a.id ORDER BY wr.id DESC LIMIT 1) AS last_round_condition,
+              (SELECT v.bp_systolic FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_bp_systolic,
+              (SELECT v.bp_diastolic FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_bp_diastolic,
+              (SELECT v.temperature FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_temperature,
+              (SELECT v.spo2 FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_spo2,
+              (SELECT v.pulse FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_pulse,
+              (SELECT v.early_warning_flag FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_early_warning
        FROM admissions a
        INNER JOIN patients p ON p.id = a.patient_id
        INNER JOIN wards w ON w.id = a.ward_id
        LEFT JOIN beds b ON b.id = a.bed_id
-       INNER JOIN users u ON u.id = a.admitting_doctor_id
-       ${doctorScoped ? 'WHERE a.admitting_doctor_id = ?' : ''}
-       ORDER BY a.id DESC LIMIT 30`,
-      doctorScoped ? [req.user!.id] : []
+       INNER JOIN users u_adm ON u_adm.id = a.admitting_doctor_id
+       LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+       ${admWhere}
+       ORDER BY CASE WHEN a.status IN ('admitted','discharge_ordered') THEN 0 WHEN a.status = 'ordered' THEN 1 ELSE 2 END, a.id DESC LIMIT 50`,
+      admParams
     ),
     query(
-      `SELECT ma.*, p.mrn, p.first_name, p.last_name, a.admission_number, b.bed_number
+      `SELECT ma.*, p.mrn, p.first_name, p.last_name, a.admission_number, b.room_number, b.bed_number
        FROM medication_administrations ma
        INNER JOIN admissions a ON a.id = ma.admission_id
        INNER JOIN patients p ON p.id = ma.patient_id
        LEFT JOIN beds b ON b.id = a.bed_id
-       WHERE a.status IN ('admitted','discharge_ordered')${doctorScoped ? ' AND a.admitting_doctor_id = ?' : ''}
-       ORDER BY ma.id DESC LIMIT 40`,
-      doctorScoped ? [req.user!.id] : []
+       WHERE a.status IN ('admitted','discharge_ordered')${doctorScoped ? ' AND (a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)' : ''}
+       ORDER BY ma.id DESC LIMIT 60`,
+      doctorScoped ? [req.user!.id, req.user!.id] : []
     ),
     query<{ patient_id: number; remaining_amount: number }>(
       "SELECT patient_id, remaining_amount FROM patient_deposits WHERE status = 'active' AND remaining_amount > 0"
     ),
     query<{ patient_id: number; total_amount: number; paid_amount: number; status: string }>(
       "SELECT patient_id, total_amount, paid_amount, status FROM invoices WHERE status IN ('unpaid','partial')"
+    ),
+    query(
+      `SELECT DISTINCT u.id, u.full_name, u.specialty,
+              COALESCE(he.department_name, d.name, u.specialty) AS department
+       FROM users u
+       INNER JOIN user_roles ur ON ur.user_id = u.id
+       INNER JOIN roles r ON r.id = ur.role_id
+       LEFT JOIN departments d ON d.id = u.department_id
+       LEFT JOIN hr_employees he ON he.user_id = u.id
+       WHERE r.code = 'DOC' AND u.active = 1
+       ORDER BY u.full_name ASC`
     ),
   ]);
 
@@ -6785,24 +7886,101 @@ router.get('/ipd/overview', requireAuth, requirePermission('ipd.admission.read')
     adm.outstanding_invoices = Number((unpaidByPatient.get(Number(adm.patient_id)) || 0).toFixed(2));
   }
 
-  res.json({ wards, beds, admissions, mar, isDoctorScoped: doctorScoped });
+  res.json({ wards, beds, admissions, mar, doctors, isDoctorScoped: doctorScoped });
+});
+
+router.get('/ipd/doctor-roster', requireAuth, requirePermission('ipd.admission.read'), async (req: AuthRequest, res: Response) => {
+  const wardFilter = req.query.ward_id ? Number(req.query.ward_id) : null;
+  const acuityFilter = req.query.acuity ? String(req.query.acuity).trim() : null;
+  const statusFilter = req.query.status ? String(req.query.status).trim() : null;
+  const search = req.query.q ? `%${String(req.query.q).trim().toLowerCase()}%` : null;
+
+  const conds: string[] = ["a.status IN ('ordered','admitted','discharge_ordered','cleared')"];
+  const params: unknown[] = [];
+  if (isDoctorOnly(req.user!) || req.query.mine === 'true') {
+    conds.push('(a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)');
+    params.push(req.user!.id, req.user!.id);
+  }
+  if (wardFilter) {
+    conds.push('a.ward_id = ?');
+    params.push(wardFilter);
+  }
+  if (acuityFilter && acuityFilter !== 'all') {
+    conds.push("COALESCE(a.acuity_level, 'stable') = ?");
+    params.push(acuityFilter);
+  }
+  if (statusFilter && statusFilter !== 'all') {
+    conds.push('a.status = ?');
+    params.push(statusFilter);
+  }
+  if (search) {
+    conds.push(
+      "(LOWER(p.first_name || ' ' || p.last_name) LIKE ? OR LOWER(p.mrn) LIKE ? OR LOWER(a.admission_number) LIKE ? OR LOWER(COALESCE(b.bed_number, '')) LIKE ?)"
+    );
+    params.push(search, search, search, search);
+  }
+
+  const roster = await query<Record<string, unknown>>(
+    `SELECT a.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.allergies, p.chronic_conditions,
+            w.name AS ward_name, w.code AS ward_code, b.room_number, b.bed_number, b.status AS bed_status,
+            u_adm.full_name AS admitting_doctor_name,
+            COALESCE(u_att.full_name, u_adm.full_name) AS attending_doctor_name,
+            (SELECT wr.created_at FROM ward_rounds wr WHERE wr.admission_id = a.id ORDER BY wr.id DESC LIMIT 1) AS last_round_at,
+            (SELECT wr.condition_status FROM ward_rounds wr WHERE wr.admission_id = a.id ORDER BY wr.id DESC LIMIT 1) AS last_round_condition,
+            (SELECT COUNT(*) FROM medication_orders mo WHERE mo.admission_id = a.id AND mo.status = 'active') AS active_med_count,
+            (SELECT v.bp_systolic FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_bp_systolic,
+            (SELECT v.bp_diastolic FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_bp_diastolic,
+            (SELECT v.temperature FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_temperature,
+            (SELECT v.spo2 FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_spo2,
+            (SELECT v.pulse FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_pulse,
+            (SELECT v.early_warning_flag FROM vitals v WHERE v.admission_id = a.id ORDER BY v.id DESC LIMIT 1) AS latest_early_warning
+     FROM admissions a
+     INNER JOIN patients p ON p.id = a.patient_id
+     INNER JOIN wards w ON w.id = a.ward_id
+     LEFT JOIN beds b ON b.id = a.bed_id
+     INNER JOIN users u_adm ON u_adm.id = a.admitting_doctor_id
+     LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+     WHERE ${conds.join(' AND ')}
+     ORDER BY CASE COALESCE(a.acuity_level, 'stable') WHEN 'critical' THEN 0 WHEN 'guarded' THEN 1 ELSE 2 END, a.id DESC`,
+    params
+  );
+
+  const nowMs = Date.now();
+  for (const row of roster) {
+    const startMs = new Date(String(row.admitted_at)).getTime();
+    row.days_stayed = Math.max(1, Math.ceil((nowMs - startMs) / 86400000));
+  }
+  res.json({ roster });
 });
 
 router.get('/ipd/admissions/:id/statement', requireAuth, requirePermission('ipd.admission.read'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
   const admission = await queryOne<Record<string, unknown>>(
     `SELECT a.*, p.mrn, p.first_name, p.last_name, p.sex, p.date_of_birth, p.phone, p.patient_type, p.payer_name,
-            w.name AS ward_name, w.daily_tariff, b.bed_number, u.full_name AS doctor_name
+            p.allergies, p.chronic_conditions,
+            w.name AS ward_name, w.daily_tariff, b.room_number, b.bed_number,
+            u.full_name AS doctor_name,
+            COALESCE(he.licence_number, sc.licence_number) AS doctor_licence,
+            COALESCE(u_att.full_name, u.full_name) AS attending_doctor_name,
+            u_ds.full_name AS discharge_signed_by_name
      FROM admissions a
      INNER JOIN patients p ON p.id = a.patient_id
      INNER JOIN wards w ON w.id = a.ward_id
      LEFT JOIN beds b ON b.id = a.bed_id
      INNER JOIN users u ON u.id = a.admitting_doctor_id
+     LEFT JOIN hr_employees he ON he.user_id = u.id
+     LEFT JOIN staff_contracts sc ON sc.user_id = u.id
+     LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+     LEFT JOIN users u_ds ON u_ds.id = a.discharge_signed_by
      WHERE a.id = ?`,
     [admId]
   );
   if (!admission) return res.status(404).json({ error: 'Admission not found' });
-  if (isDoctorOnly(req.user!) && Number(admission.admitting_doctor_id) !== req.user!.id) {
+  if (
+    isDoctorOnly(req.user!) &&
+    Number(admission.admitting_doctor_id) !== req.user!.id &&
+    Number(admission.attending_doctor_id || 0) !== req.user!.id
+  ) {
     const access = await assertPatientAccess(req.user!, Number(admission.patient_id));
     if (!access.allowed) {
       return res.status(403).json({
@@ -6820,28 +7998,45 @@ router.get('/ipd/admissions/:id/statement', requireAuth, requirePermission('ipd.
     [admId, today]
   ).catch(() => {});
 
-  const [invoices, deposits, marHistory, medicationOrders, wardRounds, nursingNotes, vitals] = await Promise.all([
+  const [
+    invoices,
+    deposits,
+    marHistory,
+    medicationOrders,
+    wardRounds,
+    nursingNotes,
+    vitals,
+    labOrders,
+    imagingOrders,
+    prescriptions,
+    diagnoses,
+    addenda,
+    referrals,
+    clinic,
+  ] = await Promise.all([
     query<Record<string, unknown>>('SELECT * FROM invoices WHERE patient_id = ? ORDER BY id DESC LIMIT 20', [admission.patient_id]),
     query<Record<string, unknown>>('SELECT * FROM patient_deposits WHERE patient_id = ? ORDER BY id DESC', [admission.patient_id]),
     query('SELECT * FROM medication_administrations WHERE admission_id = ? ORDER BY id ASC', [admId]),
     query(
-      `SELECT mo.*, u.full_name AS ordered_by_name
+      `SELECT mo.*, u.full_name AS ordered_by_name, u_disc.full_name AS discontinued_by_name
        FROM medication_orders mo
        LEFT JOIN users u ON u.id = mo.ordered_by
+       LEFT JOIN users u_disc ON u_disc.id = mo.discontinued_by
        WHERE mo.admission_id = ?
        ORDER BY mo.id DESC`,
       [admId]
     ),
     query(
-      `SELECT wr.*, u.full_name AS doctor_name
+      `SELECT wr.*, wr.created_at AS recorded_at, u.full_name AS doctor_name, u_sig.full_name AS signed_by_name
        FROM ward_rounds wr
        LEFT JOIN users u ON u.id = wr.doctor_id
+       LEFT JOIN users u_sig ON u_sig.id = wr.signed_by
        WHERE wr.admission_id = ?
        ORDER BY wr.id DESC`,
       [admId]
     ),
     query(
-      `SELECT nn.*, u.full_name AS nurse_name
+      `SELECT nn.*, nn.created_at AS recorded_at, u.full_name AS nurse_name
        FROM nursing_notes nn
        LEFT JOIN users u ON u.id = nn.nurse_id
        WHERE nn.admission_id = ?
@@ -6856,7 +8051,81 @@ router.get('/ipd/admissions/:id/statement', requireAuth, requirePermission('ipd.
        ORDER BY v.id DESC LIMIT 20`,
       [admId, admission.visit_id || -1]
     ),
+    query(
+      `SELECT lo.*, lt.code AS test_code, lt.name AS test_name, lt.unit, lt.reference_range, u.full_name AS ordered_by_name
+       FROM lab_orders lo
+       INNER JOIN lab_tests lt ON lt.id = lo.test_id
+       LEFT JOIN users u ON u.id = lo.ordered_by
+       WHERE lo.admission_id = ? OR (lo.visit_id IS NOT NULL AND lo.visit_id = ?)
+       ORDER BY lo.id DESC`,
+      [admId, admission.visit_id || -1]
+    ),
+    query(
+      `SELECT io.*, ic.code AS exam_code, ic.name AS exam_name, ic.modality, u.full_name AS ordered_by_name
+       FROM imaging_orders io
+       INNER JOIN imaging_catalog ic ON ic.id = io.catalog_id
+       LEFT JOIN users u ON u.id = io.ordered_by
+       WHERE io.admission_id = ? OR (io.visit_id IS NOT NULL AND io.visit_id = ?)
+       ORDER BY io.id DESC`,
+      [admId, admission.visit_id || -1]
+    ),
+    query<Record<string, unknown>>(
+      `SELECT pr.*, COALESCE(pr.prescription_type, 'OUTPATIENT') AS prescription_type,
+              u.full_name AS doctor_name, COALESCE(he.licence_number, sc.licence_number) AS doctor_licence
+       FROM prescriptions pr
+       LEFT JOIN users u ON u.id = pr.doctor_id
+       LEFT JOIN hr_employees he ON he.user_id = u.id
+       LEFT JOIN staff_contracts sc ON sc.user_id = u.id
+       WHERE pr.admission_id = ? OR (pr.visit_id IS NOT NULL AND pr.visit_id = ?)
+       ORDER BY pr.id DESC`,
+      [admId, admission.visit_id || -1]
+    ),
+    query(
+      `SELECT cd.*, u.full_name AS recorded_by_name
+       FROM clinical_diagnoses cd
+       LEFT JOIN users u ON u.id = cd.recorded_by
+       WHERE cd.admission_id = ? OR (cd.visit_id IS NOT NULL AND cd.visit_id = ?)
+       ORDER BY CASE cd.diagnosis_type WHEN 'primary' THEN 0 ELSE 1 END, cd.id ASC`,
+      [admId, admission.visit_id || -1]
+    ),
+    query(
+      `SELECT ca.*, u.full_name AS author_name
+       FROM clinical_note_addenda ca
+       LEFT JOIN users u ON u.id = ca.author_id
+       WHERE ca.admission_id = ? OR (ca.visit_id IS NOT NULL AND ca.visit_id = ?)
+       ORDER BY ca.id ASC`,
+      [admId, admission.visit_id || -1]
+    ),
+    query(
+      `SELECT cr.*, u.full_name AS ordered_by_name, u_tgt.full_name AS target_doctor_name
+       FROM clinical_referrals cr
+       LEFT JOIN users u ON u.id = cr.ordered_by
+       LEFT JOIN users u_tgt ON u_tgt.id = cr.target_doctor_id
+       WHERE cr.admission_id = ? OR (cr.visit_id IS NOT NULL AND cr.visit_id = ?)
+       ORDER BY cr.id DESC`,
+      [admId, admission.visit_id || -1]
+    ),
+    getClinicSettings(),
   ]);
+
+  if (prescriptions.length > 0) {
+    const rxIds = prescriptions.map((r) => r.id);
+    const ph = rxIds.map(() => '?').join(',');
+    const rxItems = await query<Record<string, unknown>>(
+      `SELECT pi.*, m.code AS medicine_code, m.medicine_name, m.generic_name, m.brand_name, m.strength, m.form
+       FROM prescription_items pi
+       INNER JOIN medicines m ON m.id = pi.medicine_id
+       WHERE pi.prescription_id IN (${ph})`,
+      rxIds
+    );
+    const itemsByRx = new Map<number, Record<string, unknown>[]>();
+    for (const it of rxItems) {
+      const k = Number(it.prescription_id);
+      if (!itemsByRx.has(k)) itemsByRx.set(k, []);
+      itemsByRx.get(k)!.push(it);
+    }
+    for (const rx of prescriptions) rx.items = itemsByRx.get(Number(rx.id)) || [];
+  }
 
   if (invoices.length > 0) {
     const invIds = invoices.map((i) => i.id);
@@ -6871,7 +8140,23 @@ router.get('/ipd/admissions/:id/statement', requireAuth, requirePermission('ipd.
     for (const inv of invoices) inv.items = byInv.get(Number(inv.id)) || [];
   }
 
-  res.json({ admission, invoices, deposits, marHistory, medicationOrders, wardRounds, nursingNotes, vitals });
+  res.json({
+    admission,
+    clinic,
+    invoices,
+    deposits,
+    marHistory,
+    medicationOrders,
+    wardRounds,
+    nursingNotes,
+    vitals,
+    labOrders,
+    imagingOrders,
+    prescriptions,
+    diagnoses,
+    addenda,
+    referrals,
+  });
 });
 
 router.post('/ipd/admissions/:id/accrue-bed', requireAuth, requirePermission('ipd.bed.bill'), async (req: AuthRequest, res: Response) => {
@@ -7017,15 +8302,17 @@ router.post('/ipd/admissions/:id/accrue-bed', requireAuth, requirePermission('ip
 });
 
 router.post('/ipd/admissions', requireAuth, requirePermission('ipd.admission.create'), async (req: AuthRequest, res: Response) => {
-  const { patient_id, visit_id, ward_id, admission_diagnosis, initial_medication, initial_dose } = req.body || {};
+  const { patient_id, visit_id, ward_id, admission_diagnosis, initial_medication, initial_dose, acuity_level = 'stable', attending_doctor_id } = req.body || {};
   if (!patient_id || !ward_id || !admission_diagnosis?.trim()) {
     return res.status(400).json({ error: 'Patient, ward, and admission diagnosis are required.' });
   }
+  const cleanAcuity = ['stable', 'guarded', 'critical'].includes(String(acuity_level)) ? String(acuity_level) : 'stable';
+  const attendingId = attending_doctor_id ? Number(attending_doctor_id) : req.user!.id;
   const admNum = await nextSequence('ADM');
   const resAdm = await execute(
-    `INSERT INTO admissions (admission_number, patient_id, visit_id, admitting_doctor_id, ward_id, admission_diagnosis, status)
-     VALUES (?, ?, ?, ?, ?, ?, 'ordered')`,
-    [admNum, Number(patient_id), visit_id ? Number(visit_id) : null, req.user!.id, Number(ward_id), admission_diagnosis.trim()]
+    `INSERT INTO admissions (admission_number, patient_id, visit_id, admitting_doctor_id, attending_doctor_id, acuity_level, ward_id, admission_diagnosis, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ordered')`,
+    [admNum, Number(patient_id), visit_id ? Number(visit_id) : null, req.user!.id, attendingId, cleanAcuity, Number(ward_id), admission_diagnosis.trim()]
   );
 
   if (initial_medication?.trim()) {
@@ -7043,7 +8330,7 @@ router.post('/ipd/admissions', requireAuth, requirePermission('ipd.admission.cre
     targetRole: 'WRD',
     title: 'New Admission Order',
     message: `${admNum} ordered for ward bed allocation.`,
-    severity: 'info',
+    severity: cleanAcuity === 'critical' ? 'warning' : 'info',
     entityType: 'admission',
     entityId: resAdm.insertId,
   });
@@ -7054,25 +8341,271 @@ router.post('/ipd/admissions', requireAuth, requirePermission('ipd.admission.cre
     entityType: 'admission',
     entityId: resAdm.insertId,
     patientId: Number(patient_id),
-    after: { admNum, ward_id },
+    after: { admNum, ward_id, acuity_level: cleanAcuity, attending_doctor_id: attendingId },
     req,
   });
 
   res.status(201).json({ id: resAdm.insertId, admissionNumber: admNum });
 });
 
+router.patch('/ipd/admissions/:id/assign-doctor', requireAuth, requirePermission('ipd.admission.create', 'ipd.bed.assign'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const { attending_doctor_id, acuity_level } = req.body || {};
+  const adm = await queryOne<{ id: number; patient_id: number; status: string; admitting_doctor_id: number; attending_doctor_id: number | null }>(
+    'SELECT id, patient_id, status, admitting_doctor_id, attending_doctor_id FROM admissions WHERE id = ?',
+    [admId]
+  );
+  if (!adm) return res.status(404).json({ error: 'Admission not found.' });
+  if (adm.status === 'discharged') return res.status(409).json({ error: 'Cannot reassign a discharged admission.' });
+
+  const updates: string[] = [];
+  const params: unknown[] = [];
+  if (attending_doctor_id) {
+    const doc = await queryOne<{ id: number; full_name: string }>('SELECT id, full_name FROM users WHERE id = ? AND active = 1', [Number(attending_doctor_id)]);
+    if (!doc) return res.status(404).json({ error: 'Attending clinician not found.' });
+    updates.push('attending_doctor_id = ?');
+    params.push(doc.id);
+  }
+  if (acuity_level && ['stable', 'guarded', 'critical'].includes(String(acuity_level))) {
+    updates.push('acuity_level = ?');
+    params.push(String(acuity_level));
+  }
+  if (updates.length === 0) return res.status(400).json({ error: 'No valid update fields supplied.' });
+
+  params.push(admId);
+  await execute(`UPDATE admissions SET ${updates.join(', ')} WHERE id = ?`, params);
+  await writeAuditLog({
+    user: req.user,
+    action: 'ipd.admission.assign_doctor',
+    entityType: 'admission',
+    entityId: admId,
+    patientId: adm.patient_id,
+    after: { attending_doctor_id, acuity_level },
+    req,
+  });
+  res.json({ ok: true });
+});
+
+router.post('/ipd/admissions/:id/prescriptions', requireAuth, requirePermission('prescription.create'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const out = await createStructuredPrescription({
+    req,
+    admissionId: admId,
+    prescriptionType: req.body?.prescription_type || 'INPATIENT',
+    body: req.body || {},
+  });
+  res.status(out.statusCode).json(out.payload);
+});
+
+router.post('/ipd/admissions/:id/orders/lab', requireAuth, requirePermission('order.lab.create'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const { test_id, clinical_notes, urgency = 'routine' } = req.body || {};
+  if (!test_id) return res.status(400).json({ error: 'test_id is required.' });
+  const cleanUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
+
+  const result = await withTransaction(async () => {
+    const adm = await queryOne<{ id: number; patient_id: number; visit_id: number | null; admitting_doctor_id: number; attending_doctor_id: number | null; status: string }>(
+      'SELECT id, patient_id, visit_id, admitting_doctor_id, attending_doctor_id, status FROM admissions WHERE id = ?',
+      [admId]
+    );
+    if (!adm) return { ok: false as const, error: 'Admission not found.', httpStatus: 404 };
+    if (adm.status === 'discharged') return { ok: false as const, error: 'Cannot place lab orders on a discharged admission.', httpStatus: 409 };
+    if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
+      const access = await assertPatientAccess(req.user!, adm.patient_id);
+      if (!access.allowed) return { ok: false as const, error: 'Access denied: inpatient admission belongs to another clinician.', httpStatus: 403 };
+    }
+
+    const test = await queryOne<{ id: number; code: string; name: string; price: number }>('SELECT id, code, name, price FROM lab_tests WHERE id = ?', [Number(test_id)]);
+    if (!test) return { ok: false as const, error: 'Lab test not found.', httpStatus: 404 };
+
+    const patient = await queryOne<{ patient_type: string; payer_name: string | null }>('SELECT patient_type, payer_name FROM patients WHERE id = ?', [adm.patient_id]);
+    const invNum = await nextSequence('INV');
+    const invStatus = patient?.patient_type === 'insurance' || patient?.patient_type === 'credit'
+      ? 'credit_billed'
+      : patient?.patient_type === 'exempt'
+        ? 'paid'
+        : 'unpaid';
+    const total = patient?.patient_type === 'exempt' ? 0 : Number(test.price);
+    const invRes = await execute(
+      `INSERT INTO invoices (invoice_number, patient_id, visit_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      [invNum, adm.patient_id, adm.visit_id, patient?.patient_type || 'self-pay', patient?.payer_name || null, total, total, invStatus === 'paid' ? total : 0, invStatus, `IPD Lab: ${test.name}`, req.user!.id]
+    );
+    await execute(
+      'INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      [invRes.insertId, test.code, test.name, 'lab', total, total]
+    );
+    await postInvoiceAccrualJE({
+      invoiceId: invRes.insertId,
+      invoiceNumber: invNum,
+      payerType: patient?.patient_type || 'self-pay',
+      totalAmount: total,
+      postedBy: req.user!.id,
+      description: `IPD lab accrual ${invNum} (${test.name})`,
+    });
+
+    const ordRes = await execute(
+      'INSERT INTO lab_orders (visit_id, admission_id, patient_id, test_id, invoice_id, ordered_by, urgency, clinical_notes, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [adm.visit_id, admId, adm.patient_id, test.id, invRes.insertId, req.user!.id, cleanUrgency, clinical_notes || null, 'ordered']
+    );
+
+    await createNotification({
+      targetRole: invStatus === 'unpaid' ? 'CSH' : 'LAB',
+      title: cleanUrgency === 'STAT' ? 'STAT Inpatient Lab Order' : 'New Inpatient Lab Order',
+      message: `${test.name} [${cleanUrgency}] ordered for admission #${admId} (${invNum}).`,
+      severity: cleanUrgency === 'STAT' ? 'warning' : 'info',
+      entityType: 'lab_order',
+      entityId: ordRes.insertId,
+    });
+    await writeAuditLog({
+      user: req.user,
+      action: 'lab.order.create',
+      entityType: 'lab_order',
+      entityId: ordRes.insertId,
+      patientId: adm.patient_id,
+      after: { admissionId: admId, test_code: test.code, urgency: cleanUrgency, invoice_number: invNum },
+      req,
+    });
+    return { ok: true as const, id: ordRes.insertId, urgency: cleanUrgency, invoiceNumber: invNum };
+  });
+
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('lab:updated', { admissionId: admId, orderId: result.id });
+  res.status(201).json(result);
+});
+
+router.post('/ipd/admissions/:id/orders/imaging', requireAuth, requirePermission('order.imaging.create'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const { catalog_id, clinical_question, urgency = 'routine' } = req.body || {};
+  if (!catalog_id) return res.status(400).json({ error: 'catalog_id is required.' });
+  const cleanUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
+
+  const result = await withTransaction(async () => {
+    const adm = await queryOne<{ id: number; patient_id: number; visit_id: number | null; admitting_doctor_id: number; attending_doctor_id: number | null; status: string }>(
+      'SELECT id, patient_id, visit_id, admitting_doctor_id, attending_doctor_id, status FROM admissions WHERE id = ?',
+      [admId]
+    );
+    if (!adm) return { ok: false as const, error: 'Admission not found.', httpStatus: 404 };
+    if (adm.status === 'discharged') return { ok: false as const, error: 'Cannot place imaging orders on a discharged admission.', httpStatus: 409 };
+    if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
+      const access = await assertPatientAccess(req.user!, adm.patient_id);
+      if (!access.allowed) return { ok: false as const, error: 'Access denied: inpatient admission belongs to another clinician.', httpStatus: 403 };
+    }
+
+    const exam = await queryOne<{ id: number; code: string; name: string; price: number }>('SELECT id, code, name, price FROM imaging_catalog WHERE id = ?', [Number(catalog_id)]);
+    if (!exam) return { ok: false as const, error: 'Imaging exam not found.', httpStatus: 404 };
+
+    const patient = await queryOne<{ patient_type: string; payer_name: string | null }>('SELECT patient_type, payer_name FROM patients WHERE id = ?', [adm.patient_id]);
+    const invNum = await nextSequence('INV');
+    const invStatus = patient?.patient_type === 'insurance' || patient?.patient_type === 'credit'
+      ? 'credit_billed'
+      : patient?.patient_type === 'exempt'
+        ? 'paid'
+        : 'unpaid';
+    const total = patient?.patient_type === 'exempt' ? 0 : Number(exam.price);
+    const invRes = await execute(
+      `INSERT INTO invoices (invoice_number, patient_id, visit_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      [invNum, adm.patient_id, adm.visit_id, patient?.patient_type || 'self-pay', patient?.payer_name || null, total, total, invStatus === 'paid' ? total : 0, invStatus, `IPD Imaging: ${exam.name}`, req.user!.id]
+    );
+    await execute(
+      'INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      [invRes.insertId, exam.code, exam.name, 'imaging', total, total]
+    );
+    await postInvoiceAccrualJE({
+      invoiceId: invRes.insertId,
+      invoiceNumber: invNum,
+      payerType: patient?.patient_type || 'self-pay',
+      totalAmount: total,
+      postedBy: req.user!.id,
+      description: `IPD imaging accrual ${invNum} (${exam.name})`,
+    });
+
+    const ordRes = await execute(
+      'INSERT INTO imaging_orders (visit_id, admission_id, patient_id, catalog_id, invoice_id, ordered_by, urgency, clinical_question, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [adm.visit_id, admId, adm.patient_id, exam.id, invRes.insertId, req.user!.id, cleanUrgency, clinical_question || null, 'ordered']
+    );
+
+    await createNotification({
+      targetRole: invStatus === 'unpaid' ? 'CSH' : 'IMG',
+      title: cleanUrgency === 'STAT' ? 'STAT Inpatient Imaging Order' : 'New Inpatient Imaging Order',
+      message: `${exam.name} [${cleanUrgency}] ordered for admission #${admId} (${invNum}).`,
+      severity: cleanUrgency === 'STAT' ? 'warning' : 'info',
+      entityType: 'imaging_order',
+      entityId: ordRes.insertId,
+    });
+    await writeAuditLog({
+      user: req.user,
+      action: 'imaging.order.create',
+      entityType: 'imaging_order',
+      entityId: ordRes.insertId,
+      patientId: adm.patient_id,
+      after: { admissionId: admId, exam_code: exam.code, urgency: cleanUrgency, invoice_number: invNum },
+      req,
+    });
+    return { ok: true as const, id: ordRes.insertId, urgency: cleanUrgency, invoiceNumber: invNum };
+  });
+
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('imaging:updated', { admissionId: admId, orderId: result.id });
+  res.status(201).json(result);
+});
+
+router.post('/ipd/admissions/:id/referrals', requireAuth, requirePermission('visit.update', 'ipd.admission.create'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const { referral_type = 'specialist', target_specialty, target_department, target_doctor_id, reason, urgency = 'routine' } = req.body || {};
+  if (!String(reason || '').trim()) return res.status(400).json({ error: 'Referral clinical reason is required.' });
+  const adm = await queryOne<{ id: number; patient_id: number; visit_id: number | null; admitting_doctor_id: number; attending_doctor_id: number | null; status: string }>(
+    'SELECT id, patient_id, visit_id, admitting_doctor_id, attending_doctor_id, status FROM admissions WHERE id = ?',
+    [admId]
+  );
+  if (!adm) return res.status(404).json({ error: 'Admission not found.' });
+  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
+    const access = await assertPatientAccess(req.user!, adm.patient_id);
+    if (!access.allowed) return res.status(403).json({ error: 'Access denied: inpatient admission belongs to another clinician.' });
+  }
+  const cleanUrgency = ['routine', 'urgent', 'STAT'].includes(String(urgency)) ? String(urgency) : 'routine';
+  const cleanType = ['specialist', 'procedure', 'external', 'physiotherapy'].includes(String(referral_type)) ? String(referral_type) : 'specialist';
+  const inserted = await execute(
+    `INSERT INTO clinical_referrals (patient_id, visit_id, admission_id, ordered_by, referral_type, target_specialty, target_doctor_id, urgency, reason, clinical_summary)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      adm.patient_id,
+      adm.visit_id,
+      admId,
+      req.user!.id,
+      cleanType,
+      String(target_specialty || target_department || 'General Medicine').trim(),
+      target_doctor_id ? Number(target_doctor_id) : null,
+      cleanUrgency,
+      String(reason).trim(),
+      req.body?.clinical_summary ? String(req.body.clinical_summary).trim() : target_department ? `Department: ${String(target_department).trim()}` : null,
+    ]
+  );
+  await writeAuditLog({
+    user: req.user,
+    action: 'clinical.referral.create',
+    entityType: 'clinical_referral',
+    entityId: inserted.insertId,
+    patientId: adm.patient_id,
+    after: { admissionId: admId, referral_type: cleanType, target_specialty, urgency: cleanUrgency },
+    req,
+  });
+  res.status(201).json({ id: inserted.insertId });
+});
+
 router.post('/ipd/admissions/:id/medication-orders', requireAuth, requirePermission('ipd.admission.create', 'prescription.create'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
-  const { medicine_id, medicine_name, dose, route = 'Oral', frequency = 'BID', prn = false } = req.body || {};
+  const { medicine_id, medicine_name, dose, route = 'Oral', frequency = 'BID', prn = false, prn_condition, stop_review_at } = req.body || {};
   if (!medicine_name?.trim() || !dose?.trim()) {
     return res.status(400).json({ error: 'Medication name and dose are required.' });
   }
-  const adm = await queryOne<{ id: number; patient_id: number; admitting_doctor_id: number; status: string }>(
-    'SELECT id, patient_id, admitting_doctor_id, status FROM admissions WHERE id = ?',
+  const adm = await queryOne<{ id: number; patient_id: number; admitting_doctor_id: number; attending_doctor_id: number | null; status: string }>(
+    'SELECT id, patient_id, admitting_doctor_id, attending_doctor_id, status FROM admissions WHERE id = ?',
     [admId]
   );
   if (!adm || adm.status === 'discharged') return res.status(404).json({ error: 'Active admission not found.' });
-  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id) {
+  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
     const access = await assertPatientAccess(req.user!, adm.patient_id);
     if (!access.allowed) {
       return res.status(403).json({ error: 'Access denied: inpatient admission belongs to another clinician.' });
@@ -7091,9 +8624,9 @@ router.post('/ipd/admissions/:id/medication-orders', requireAuth, requirePermiss
 
   const orderId = await withTransaction(async () => {
     const inserted = await execute(
-      `INSERT INTO medication_orders (admission_id, patient_id, medicine_id, medicine_name, dose, route, frequency, prn, ordered_by, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
-      [admId, adm.patient_id, medicine_id ? Number(medicine_id) : null, medicine_name.trim(), dose.trim(), route, frequency, prn ? 1 : 0, req.user!.id]
+      `INSERT INTO medication_orders (admission_id, patient_id, medicine_id, medicine_name, dose, route, frequency, prn, prn_condition, stop_review_at, ordered_by, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+      [admId, adm.patient_id, medicine_id ? Number(medicine_id) : null, medicine_name.trim(), dose.trim(), route, frequency, prn ? 1 : 0, prn_condition || null, stop_review_at || null, req.user!.id]
     );
     for (const slot of slots) {
       await execute(
@@ -7116,36 +8649,209 @@ router.post('/ipd/admissions/:id/medication-orders', requireAuth, requirePermiss
   res.status(201).json({ id: orderId, scheduledSlots: slots });
 });
 
+router.post('/ipd/medication-orders/:orderId/discontinue', requireAuth, requirePermission('ipd.admission.create', 'prescription.create'), async (req: AuthRequest, res: Response) => {
+  const orderId = Number(req.params.orderId);
+  const reason = String(req.body?.reason || '').trim();
+  if (reason.length < 5) return res.status(400).json({ error: 'A clinical discontinuation reason (min 5 chars) is required.' });
+
+  const mo = await queryOne<{ id: number; admission_id: number; patient_id: number; medicine_name: string; prescription_id: number | null; status: string }>(
+    'SELECT id, admission_id, patient_id, medicine_name, prescription_id, status FROM medication_orders WHERE id = ?',
+    [orderId]
+  );
+  if (!mo) return res.status(404).json({ error: 'Medication order not found.' });
+  if (mo.status === 'stopped') return res.status(409).json({ error: 'Medication order is already stopped.' });
+
+  const adm = await queryOne<{ admitting_doctor_id: number; attending_doctor_id: number | null }>(
+    'SELECT admitting_doctor_id, attending_doctor_id FROM admissions WHERE id = ?',
+    [mo.admission_id]
+  );
+  if (isDoctorOnly(req.user!) && adm && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
+    const access = await assertPatientAccess(req.user!, mo.patient_id);
+    if (!access.allowed) return res.status(403).json({ error: 'Access denied: inpatient order belongs to another clinician.' });
+  }
+
+  const ts = nowSql();
+  await withTransaction(async () => {
+    await execute(
+      "UPDATE medication_orders SET status = 'stopped', stop_at = ?, discontinue_reason = ?, discontinued_by = ?, discontinued_at = ? WHERE id = ?",
+      [ts, reason, req.user!.id, ts, orderId]
+    );
+    await execute(
+      "UPDATE medication_administrations SET status = 'withheld', reason_not_given = ? WHERE medication_order_id = ? AND status = 'due'",
+      [`Discontinued: ${reason}`, orderId]
+    );
+    if (mo.prescription_id) {
+      await execute(
+        "UPDATE prescriptions SET status = CASE WHEN status IN ('cancelled','discontinued') THEN status ELSE 'discontinued' END, discontinued_at = COALESCE(discontinued_at, ?), discontinued_by = COALESCE(discontinued_by, ?), discontinue_reason = COALESCE(discontinue_reason, ?), updated_at = ? WHERE id = ?",
+        [ts, req.user!.id, reason, ts, mo.prescription_id]
+      );
+    }
+    await writeAuditLog({
+      user: req.user,
+      action: 'ipd.medication_order.discontinue',
+      entityType: 'medication_order',
+      entityId: orderId,
+      patientId: mo.patient_id,
+      reason,
+      after: { medicine_name: mo.medicine_name, prescription_id: mo.prescription_id },
+      req,
+    });
+  });
+
+  broadcastClinicEvent('pharmacy:updated', { admissionId: mo.admission_id, prescriptionId: mo.prescription_id });
+  res.json({ ok: true });
+});
+
 router.post('/ipd/admissions/:id/rounds', requireAuth, requirePermission('ipd.admission.create', 'visit.update'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
-  const { subjective, objective, assessment, plan } = req.body || {};
+  const {
+    subjective,
+    objective,
+    assessment,
+    plan,
+    round_type = 'daily',
+    condition_status = 'stable',
+    clinical_goals,
+    discharge_readiness = 'not_ready',
+    transfer_recommendation,
+    note_status = 'draft',
+    diagnoses,
+  } = req.body || {};
   if (!assessment?.trim() || !plan?.trim()) {
     return res.status(400).json({ error: 'Ward round assessment and plan are required.' });
   }
-  const adm = await queryOne<{ id: number; patient_id: number; admitting_doctor_id: number; status: string }>(
-    'SELECT id, patient_id, admitting_doctor_id, status FROM admissions WHERE id = ?',
+  const adm = await queryOne<{ id: number; patient_id: number; visit_id: number | null; bed_id: number | null; admitting_doctor_id: number; attending_doctor_id: number | null; status: string }>(
+    'SELECT id, patient_id, visit_id, bed_id, admitting_doctor_id, attending_doctor_id, status FROM admissions WHERE id = ?',
     [admId]
   );
   if (!adm) return res.status(404).json({ error: 'Admission not found.' });
   if (adm.status === 'discharged') return res.status(409).json({ error: 'Cannot record ward rounds on a discharged admission.' });
-  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id) {
+  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
     const access = await assertPatientAccess(req.user!, adm.patient_id);
     if (!access.allowed) {
       return res.status(403).json({ error: 'Access denied: inpatient admission belongs to another clinician.' });
     }
   }
 
+  const cleanNoteStatus = String(note_status) === 'signed' ? 'signed' : 'draft';
+  const ts = nowSql();
+
+  const roundId = await withTransaction(async () => {
+    const inserted = await execute(
+      `INSERT INTO ward_rounds (
+        admission_id, patient_id, bed_id, doctor_id, round_type, condition_status,
+        subjective, objective, assessment, plan, clinical_goals, discharge_readiness,
+        transfer_recommendation, note_status, signed_by, signed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        admId,
+        adm.patient_id,
+        adm.bed_id,
+        req.user!.id,
+        String(round_type || 'daily').trim(),
+        String(condition_status || 'stable').trim(),
+        subjective?.trim() || null,
+        objective?.trim() || null,
+        assessment.trim(),
+        plan.trim(),
+        clinical_goals?.trim() || null,
+        String(discharge_readiness || 'not_ready').trim(),
+        transfer_recommendation?.trim() || null,
+        cleanNoteStatus,
+        cleanNoteStatus === 'signed' ? req.user!.id : null,
+        cleanNoteStatus === 'signed' ? ts : null,
+      ]
+    );
+
+    if (Array.isArray(diagnoses) && diagnoses.length > 0) {
+      for (let i = 0; i < diagnoses.length; i++) {
+        const d = diagnoses[i];
+        const desc = String(d?.description || d?.diagnosis_text || d?.icd_code || d?.diagnosis_code || '').trim();
+        if (!desc) continue;
+        const diagType = d.diagnosis_type === 'secondary' ? 'secondary' : d.diagnosis_type === 'primary' || d.is_primary || i === 0 ? 'primary' : 'secondary';
+        await execute(
+          `INSERT INTO clinical_diagnoses (patient_id, visit_id, admission_id, icd_code, description, diagnosis_type, clinical_status, recorded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            adm.patient_id,
+            adm.visit_id,
+            admId,
+            d.icd_code || d.diagnosis_code || null,
+            desc,
+            diagType,
+            d.clinical_status || d.status || 'active',
+            req.user!.id,
+          ]
+        );
+      }
+    }
+
+    await writeAuditLog({
+      user: req.user,
+      action: cleanNoteStatus === 'signed' ? 'ipd.round.sign' : 'ipd.round.create',
+      entityType: 'ward_round',
+      entityId: inserted.insertId,
+      patientId: adm.patient_id,
+      after: { round_type, condition_status, discharge_readiness, note_status: cleanNoteStatus },
+      req,
+    });
+    return inserted.insertId;
+  });
+
+  res.status(201).json({ id: roundId, note_status: cleanNoteStatus });
+});
+
+router.patch('/ipd/rounds/:roundId/sign', requireAuth, requirePermission('ipd.admission.create', 'visit.update'), async (req: AuthRequest, res: Response) => {
+  const roundId = Number(req.params.roundId);
+  const round = await queryOne<{ id: number; admission_id: number; patient_id: number; doctor_id: number; note_status: string }>(
+    'SELECT id, admission_id, patient_id, doctor_id, note_status FROM ward_rounds WHERE id = ?',
+    [roundId]
+  );
+  if (!round) return res.status(404).json({ error: 'Ward round not found.' });
+  if (round.note_status === 'signed') return res.status(409).json({ error: 'Ward round is already signed and locked.' });
+  if (isDoctorOnly(req.user!) && Number(round.doctor_id) !== req.user!.id) {
+    const access = await assertPatientAccess(req.user!, round.patient_id);
+    if (!access.allowed) return res.status(403).json({ error: 'Access denied.' });
+  }
+  const ts = nowSql();
+  await execute("UPDATE ward_rounds SET note_status = 'signed', signed_by = ?, signed_at = ? WHERE id = ?", [req.user!.id, ts, roundId]);
+  await writeAuditLog({
+    user: req.user,
+    action: 'ipd.round.sign',
+    entityType: 'ward_round',
+    entityId: roundId,
+    patientId: round.patient_id,
+    req,
+  });
+  res.json({ ok: true, signed_at: ts });
+});
+
+router.post('/ipd/rounds/:roundId/addenda', requireAuth, requirePermission('ipd.admission.create', 'visit.update'), async (req: AuthRequest, res: Response) => {
+  const roundId = Number(req.params.roundId);
+  const note = String(req.body?.note || req.body?.addendum_text || '').trim();
+  if (note.length < 5) return res.status(400).json({ error: 'Addendum note (min 5 characters) is required.' });
+  const round = await queryOne<{ id: number; admission_id: number; patient_id: number }>(
+    'SELECT id, admission_id, patient_id FROM ward_rounds WHERE id = ?',
+    [roundId]
+  );
+  if (!round) return res.status(404).json({ error: 'Ward round not found.' });
+  if (isDoctorOnly(req.user!)) {
+    const access = await assertPatientAccess(req.user!, round.patient_id);
+    if (!access.allowed) return res.status(403).json({ error: 'Access denied.' });
+  }
+  const reason = String(req.body?.reason || 'Post-round clinical addendum').trim();
   const inserted = await execute(
-    `INSERT INTO ward_rounds (admission_id, patient_id, doctor_id, subjective, objective, assessment, plan)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [admId, adm.patient_id, req.user!.id, subjective?.trim() || null, objective?.trim() || null, assessment.trim(), plan.trim()]
+    `INSERT INTO clinical_note_addenda (entity_type, entity_id, admission_id, patient_id, addendum_text, reason, author_id)
+     VALUES ('ward_round', ?, ?, ?, ?, ?, ?)`,
+    [roundId, round.admission_id, round.patient_id, note, reason, req.user!.id]
   );
   await writeAuditLog({
     user: req.user,
-    action: 'ipd.round.create',
-    entityType: 'ward_round',
+    action: 'ipd.round.addendum',
+    entityType: 'clinical_note_addendum',
     entityId: inserted.insertId,
-    patientId: adm.patient_id,
+    patientId: round.patient_id,
+    after: { roundId },
     req,
   });
   res.status(201).json({ id: inserted.insertId });
@@ -7345,14 +9051,20 @@ router.post('/ipd/mar/:id/administer', requireAuth, requirePermission('ipd.mar.g
 
 router.post('/ipd/admissions/:id/discharge-order', requireAuth, requirePermission('ipd.discharge.create'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
-  const { discharge_summary } = req.body || {};
+  const {
+    discharge_summary,
+    discharge_condition = 'Improved',
+    discharge_instructions,
+    discharge_medications_note,
+    follow_up_date,
+  } = req.body || {};
   if (!discharge_summary?.trim()) return res.status(400).json({ error: 'Discharge summary is required.' });
-  const adm = await queryOne<{ id: number; patient_id: number; admitting_doctor_id: number; admission_number: string; status: string }>(
-    'SELECT id, patient_id, admitting_doctor_id, admission_number, status FROM admissions WHERE id = ?',
+  const adm = await queryOne<{ id: number; patient_id: number; admitting_doctor_id: number; attending_doctor_id: number | null; admission_number: string; status: string }>(
+    'SELECT id, patient_id, admitting_doctor_id, attending_doctor_id, admission_number, status FROM admissions WHERE id = ?',
     [admId]
   );
   if (!adm) return res.status(404).json({ error: 'Admission not found' });
-  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id) {
+  if (isDoctorOnly(req.user!) && Number(adm.admitting_doctor_id) !== req.user!.id && Number(adm.attending_doctor_id || 0) !== req.user!.id) {
     const access = await assertPatientAccess(req.user!, adm.patient_id);
     if (!access.allowed) {
       return res.status(403).json({ error: 'Access denied: inpatient admission belongs to another clinician.' });
@@ -7362,10 +9074,48 @@ router.post('/ipd/admissions/:id/discharge-order', requireAuth, requirePermissio
     return res.status(409).json({ error: `Discharge order can only be created from 'admitted' status (current: ${adm.status}).` });
   }
 
-  await execute("UPDATE admissions SET discharge_summary = ?, status = 'discharge_ordered' WHERE id = ?", [
-    discharge_summary.trim(),
-    admId,
-  ]);
+  const ts = nowSql();
+  await execute(
+    `UPDATE admissions
+     SET discharge_summary = ?, discharge_condition = ?, discharge_instructions = ?, discharge_medications_note = ?,
+         follow_up_date = ?, discharge_signed_by = ?, discharge_signed_at = ?, status = 'discharge_ordered'
+     WHERE id = ?`,
+    [
+      discharge_summary.trim(),
+      String(discharge_condition || 'Improved').trim(),
+      discharge_instructions?.trim() || null,
+      discharge_medications_note?.trim() || null,
+      follow_up_date?.trim() || null,
+      req.user!.id,
+      ts,
+      admId,
+    ]
+  );
+
+  // Auto-schedule follow-up appointment if follow_up_date provided
+  let followUpAppointmentId: number | null = null;
+  if (follow_up_date?.trim() && /^\d{4}-\d{2}-\d{2}$/.test(follow_up_date.trim())) {
+    const fuDate = follow_up_date.trim();
+    const assignedDoc = adm.attending_doctor_id || adm.admitting_doctor_id;
+    const existingFu = await queryOne<{ id: number }>(
+      "SELECT id FROM appointments WHERE patient_id = ? AND appointment_date = ? AND status != 'cancelled' LIMIT 1",
+      [adm.patient_id, fuDate]
+    );
+    if (!existingFu) {
+      const conflict = await queryOne<{ id: number }>(
+        "SELECT id FROM appointments WHERE doctor_id = ? AND appointment_date = ? AND status NOT IN ('cancelled','no_show') AND start_time = '09:00' LIMIT 1",
+        [assignedDoc, fuDate]
+      );
+      const startTime = conflict ? '14:00' : '09:00';
+      const endTime = conflict ? '14:30' : '09:30';
+      const fuRes = await execute(
+        `INSERT INTO appointments (patient_id, doctor_id, appointment_date, start_time, end_time, visit_type, reason, status, created_by)
+         VALUES (?, ?, ?, ?, ?, 'follow-up', ?, 'scheduled', ?)`,
+        [adm.patient_id, assignedDoc, fuDate, startTime, endTime, `Post-discharge follow-up (${adm.admission_number})`, req.user!.id]
+      );
+      followUpAppointmentId = fuRes.insertId;
+    }
+  }
 
   await createNotification({
     targetRole: 'CSH',
@@ -7382,9 +9132,37 @@ router.post('/ipd/admissions/:id/discharge-order', requireAuth, requirePermissio
     entityType: 'admission',
     entityId: admId,
     patientId: adm.patient_id,
+    after: { discharge_condition, follow_up_date },
     req,
   });
   res.json({ ok: true });
+});
+
+router.post('/ipd/admissions/:id/discharge-addendum', requireAuth, requirePermission('ipd.discharge.create', 'visit.update'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const note = String(req.body?.note || req.body?.addendum_text || '').trim();
+  if (note.length < 5) return res.status(400).json({ error: 'Discharge addendum note (min 5 characters) is required.' });
+  const adm = await queryOne<{ id: number; patient_id: number }>('SELECT id, patient_id FROM admissions WHERE id = ?', [admId]);
+  if (!adm) return res.status(404).json({ error: 'Admission not found.' });
+  if (isDoctorOnly(req.user!)) {
+    const access = await assertPatientAccess(req.user!, adm.patient_id);
+    if (!access.allowed) return res.status(403).json({ error: 'Access denied.' });
+  }
+  const reason = String(req.body?.reason || 'Post-discharge clinical addendum').trim();
+  const inserted = await execute(
+    `INSERT INTO clinical_note_addenda (entity_type, entity_id, admission_id, patient_id, addendum_text, reason, author_id)
+     VALUES ('discharge_summary', ?, ?, ?, ?, ?, ?)`,
+    [admId, admId, adm.patient_id, note, reason, req.user!.id]
+  );
+  await writeAuditLog({
+    user: req.user,
+    action: 'ipd.discharge.addendum',
+    entityType: 'clinical_note_addendum',
+    entityId: inserted.insertId,
+    patientId: adm.patient_id,
+    req,
+  });
+  res.status(201).json({ id: inserted.insertId });
 });
 
 router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.discharge.clear', 'ipd.discharge.override'), async (req: AuthRequest, res: Response) => {
@@ -7617,19 +9395,19 @@ router.get('/billing/invoices', requireAuth, requirePermission('billing.invoice.
   }
   if (search) {
     const like = `%${search}%`;
-    whereSql += ' AND (i.invoice_number LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)';
-    params.push(like, like, like, like);
+    whereSql += ' AND (i.invoice_number LIKE ? OR i.customer_name LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)';
+    params.push(like, like, like, like, like);
   }
 
   const countRow = await queryOne<{ cnt: number }>(
-    `SELECT COUNT(*) AS cnt FROM invoices i INNER JOIN patients p ON p.id = i.patient_id${whereSql}`,
+    `SELECT COUNT(*) AS cnt FROM invoices i LEFT JOIN patients p ON p.id = i.patient_id${whereSql}`,
     params
   );
 
   const invoices = await query<Record<string, unknown>>(
     `SELECT i.*, p.mrn, p.first_name, p.last_name, p.phone
      FROM invoices i
-     INNER JOIN patients p ON p.id = i.patient_id${whereSql}
+     LEFT JOIN patients p ON p.id = i.patient_id${whereSql}
      ORDER BY i.id DESC LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
@@ -7667,6 +9445,12 @@ router.get('/billing/invoices', requireAuth, requirePermission('billing.invoice.
     for (const inv of invoices) {
       inv.items = itemsByInv.get(Number(inv.id)) || [];
       inv.payments = paysByInv.get(Number(inv.id)) || [];
+      if (!inv.first_name) {
+        inv.mrn = inv.mrn || 'WALK-IN';
+        inv.first_name = inv.customer_name || 'Walk-In Customer';
+        inv.last_name = '';
+        inv.phone = inv.phone || inv.customer_phone || null;
+      }
     }
   }
 
@@ -7768,13 +9552,16 @@ router.post('/billing/payments', requireAuth, requirePermission('billing.payment
     const inv = await queryOne<{
       id: number;
       invoice_number: string;
-      patient_id: number;
+      patient_id: number | null;
       payer_type: string;
       total_amount: number;
       paid_amount: number;
       status: string;
     }>('SELECT * FROM invoices WHERE id = ?', [invoice_id]);
     if (!inv) return { ok: false as const, error: 'Invoice not found', httpStatus: 404 };
+    if (inv.status === 'paid') {
+      return { ok: false as const, error: `Invoice ${inv.invoice_number} is already paid. Duplicate payment blocked.`, httpStatus: 409 };
+    }
     if (inv.status === 'voided' || inv.status === 'refunded') {
       return { ok: false as const, error: `Cannot pay a ${inv.status} invoice.`, httpStatus: 409 };
     }
@@ -7787,14 +9574,14 @@ router.post('/billing/payments', requireAuth, requirePermission('billing.payment
     const payRes = await execute(
       `INSERT INTO payments (invoice_id, patient_id, shift_id, amount, payment_method, reference_number, status, created_by)
        VALUES (?, ?, ?, ?, ?, ?, 'completed', ?)`,
-      [inv.id, inv.patient_id, openShift.id, payAmount, payment_method, reference_number || null, req.user!.id]
+      [inv.id, inv.patient_id ?? null, openShift.id, payAmount, payment_method, reference_number || null, req.user!.id]
     );
 
     const receiptNumber = await nextSequence('RCP');
     const rcpRes = await execute(
       `INSERT INTO receipts (receipt_number, payment_id, invoice_id, patient_id, amount, payment_method, issued_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [receiptNumber, payRes.insertId, inv.id, inv.patient_id, payAmount, payment_method, req.user!.id]
+      [receiptNumber, payRes.insertId, inv.id, inv.patient_id ?? null, payAmount, payment_method, req.user!.id]
     );
 
     const newPaid = Number((Number(inv.paid_amount) + payAmount).toFixed(2));
@@ -7831,6 +9618,7 @@ router.post('/billing/payments', requireAuth, requirePermission('billing.payment
         invoiceId: inv.id,
         invoiceNumber: inv.invoice_number,
         receiptNumber,
+        paymentMethod: String(payment_method),
         userId: req.user!.id,
       });
     }
@@ -8034,17 +9822,23 @@ router.post('/billing/deposits/:id/apply', requireAuth, requirePermission('billi
 });
 
 router.get('/billing/receipts/:receiptNumber', requireAuth, requirePermission('billing.receipt.print', 'finance.report.view'), async (req, res) => {
-  const receipt = await queryOne(
-    `SELECT r.*, i.invoice_number, i.total_amount, i.paid_amount, i.discount_amount,
+  const receipt = await queryOne<Record<string, unknown>>(
+    `SELECT r.*, i.invoice_number, i.total_amount, i.paid_amount, i.discount_amount, i.customer_name, i.customer_phone, i.source_type,
             p.mrn, p.first_name, p.last_name, p.phone, u.full_name AS cashier_name
      FROM receipts r
      INNER JOIN invoices i ON i.id = r.invoice_id
-     INNER JOIN patients p ON p.id = r.patient_id
+     LEFT JOIN patients p ON p.id = r.patient_id
      INNER JOIN users u ON u.id = r.issued_by
      WHERE r.receipt_number = ?`,
     [req.params.receiptNumber]
   );
   if (!receipt) return res.status(404).json({ error: 'Receipt not found' });
+  if (!receipt.first_name) {
+    receipt.mrn = receipt.mrn || 'WALK-IN';
+    receipt.first_name = receipt.customer_name || 'Walk-In Customer';
+    receipt.last_name = '';
+    receipt.phone = receipt.phone || receipt.customer_phone || null;
+  }
   const items = await query('SELECT * FROM invoice_items WHERE invoice_id = ?', [(receipt as { invoice_id: number }).invoice_id]);
   res.json({ receipt, items });
 });
@@ -8351,6 +10145,31 @@ router.post('/billing/approvals/:id/decide', requireAuth, requirePermission('bil
             await execute("UPDATE invoices SET status = 'voided' WHERE id = ?", [inv.id]);
             await execute("UPDATE lab_orders SET status = 'cancelled' WHERE invoice_id = ? AND status IN ('ordered','collected')", [inv.id]);
             await execute("UPDATE imaging_orders SET status = 'cancelled' WHERE invoice_id = ? AND status IN ('ordered','scheduled')", [inv.id]);
+            // Release pharmacy_sales & pending_billed_qty when voiding unpaid invoice
+            const linkedSales = await query<{ id: number; prescription_id: number | null }>(
+              'SELECT id, prescription_id FROM pharmacy_sales WHERE invoice_id = ?',
+              [inv.id]
+            );
+            for (const ps of linkedSales) {
+              const sItems = await query<{ prescription_item_id: number | null; quantity: number }>(
+                'SELECT prescription_item_id, quantity FROM pharmacy_sale_items WHERE sale_id = ?',
+                [ps.id]
+              );
+              for (const si of sItems) {
+                if (si.prescription_item_id) {
+                  await execute(
+                    'UPDATE prescription_items SET pending_billed_qty = CASE WHEN COALESCE(pending_billed_qty, 0) >= ? THEN pending_billed_qty - ? ELSE 0 END WHERE id = ?',
+                    [Number(si.quantity), Number(si.quantity), si.prescription_item_id]
+                  );
+                }
+              }
+              await execute("UPDATE pharmacy_sales SET payment_status = 'cancelled', dispense_status = 'cancelled' WHERE id = ?", [ps.id]);
+              if (ps.prescription_id) {
+                const rxItems = await query<{ dispensed_qty: number }>('SELECT dispensed_qty FROM prescription_items WHERE prescription_id = ?', [ps.prescription_id]);
+                const anyDisp = rxItems.some((i) => Number(i.dispensed_qty || 0) > 0);
+                await execute('UPDATE prescriptions SET status = ? WHERE id = ?', [anyDisp ? 'partial' : 'awaiting_stock_check', ps.prescription_id]);
+              }
+            }
             await execute("UPDATE prescriptions SET status = 'cancelled' WHERE invoice_id = ? AND status IN ('draft','pending_payment','pending')", [inv.id]);
             await execute("UPDATE nursing_procedures SET status = 'cancelled' WHERE invoice_id = ? AND status = 'ordered'", [inv.id]);
 
@@ -11362,6 +13181,7 @@ router.get('/reports/:type', requireAuth, async (req: AuthRequest, res: Response
     'ar-ageing': ['finance.report.view', 'audit.read', 'accounting.ledger.manage'],
     'opd-diagnoses': ['finance.report.view', 'audit.read', 'visit.read'],
     'my-clinical-reports': ['visit.read', 'finance.report.view', 'audit.read'],
+    'inpatient-summary': ['ipd.admission.read', 'visit.read', 'finance.report.view', 'audit.read'],
     'lab-turnaround': ['finance.report.view', 'audit.read', 'lab.order.read'],
     'stock-valuation': ['finance.report.view', 'audit.read', 'store.item.read'],
     'payroll-summary': ['finance.report.view', 'accounting.ledger.manage', 'finance.payroll.generate', 'audit.read'],
@@ -11415,22 +13235,91 @@ router.get('/reports/:type', requireAuth, async (req: AuthRequest, res: Response
 
   if (type === 'my-clinical-reports') {
     const doctorScoped = isDoctorOnly(req.user!);
+    const [rows, inpatientRows, rxBreakdown, summaryRow] = await Promise.all([
+      query(
+        `SELECT v.id, v.visit_number, substr(v.created_at, 1, 10) AS visit_date,
+                p.mrn, p.first_name || ' ' || p.last_name AS patient_name,
+                COALESCE(v.diagnosis_code, '-') AS diagnosis_code,
+                COALESCE(v.diagnosis_text, v.chief_complaint, 'Pending Assessment') AS diagnosis_text,
+                v.treatment_plan, v.note_status, v.status, v.workflow_stage, v.triage_priority,
+                COALESCE(u.full_name, 'Unassigned') AS doctor_name,
+                (SELECT COUNT(*) FROM lab_orders lo WHERE lo.visit_id = v.id) AS lab_count,
+                (SELECT COUNT(*) FROM imaging_orders io WHERE io.visit_id = v.id) AS imaging_count,
+                (SELECT COUNT(*) FROM prescriptions pr WHERE pr.visit_id = v.id) AS rx_count
+         FROM visits v
+         INNER JOIN patients p ON p.id = v.patient_id
+         LEFT JOIN users u ON u.id = v.doctor_id
+         WHERE substr(v.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND v.doctor_id = ?' : ''}
+         ORDER BY v.id DESC LIMIT 100`,
+        doctorScoped ? [fromDate, toDate, req.user!.id] : [fromDate, toDate]
+      ),
+      query(
+        `SELECT a.id, a.admission_number, substr(a.admitted_at, 1, 10) AS admitted_date,
+                p.mrn, p.first_name || ' ' || p.last_name AS patient_name,
+                w.name AS ward_name, b.room_number, b.bed_number, a.acuity_level, a.status,
+                a.admission_diagnosis,
+                COALESCE(u_att.full_name, u_adm.full_name) AS doctor_name,
+                (SELECT COUNT(*) FROM ward_rounds wr WHERE wr.admission_id = a.id) AS round_count,
+                (SELECT COUNT(*) FROM prescriptions pr WHERE pr.admission_id = a.id) AS rx_count
+         FROM admissions a
+         INNER JOIN patients p ON p.id = a.patient_id
+         INNER JOIN wards w ON w.id = a.ward_id
+         LEFT JOIN beds b ON b.id = a.bed_id
+         INNER JOIN users u_adm ON u_adm.id = a.admitting_doctor_id
+         LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+         WHERE substr(a.admitted_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND (a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)' : ''}
+         ORDER BY a.id DESC LIMIT 80`,
+        doctorScoped ? [fromDate, toDate, req.user!.id, req.user!.id] : [fromDate, toDate]
+      ),
+      query(
+        `SELECT COALESCE(pr.prescription_type, 'OUTPATIENT') AS prescription_type, pr.status, COUNT(*) AS count
+         FROM prescriptions pr
+         WHERE substr(pr.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND pr.doctor_id = ?' : ''}
+         GROUP BY COALESCE(pr.prescription_type, 'OUTPATIENT'), pr.status`,
+        doctorScoped ? [fromDate, toDate, req.user!.id] : [fromDate, toDate]
+      ),
+      queryOne<Record<string, number>>(
+        `SELECT
+          (SELECT COUNT(*) FROM visits v WHERE substr(v.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND v.doctor_id = ?' : ''}) AS total_opd_visits,
+          (SELECT COUNT(*) FROM visits v WHERE v.note_status = 'signed' AND substr(v.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND v.doctor_id = ?' : ''}) AS signed_opd_notes,
+          (SELECT COUNT(*) FROM admissions a WHERE substr(a.admitted_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND (a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)' : ''}) AS total_admissions,
+          (SELECT COUNT(*) FROM ward_rounds wr WHERE substr(wr.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND wr.doctor_id = ?' : ''}) AS total_ward_rounds,
+          (SELECT COUNT(*) FROM prescriptions pr WHERE substr(pr.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND pr.doctor_id = ?' : ''}) AS total_prescriptions`,
+        doctorScoped
+          ? [
+              fromDate, toDate, req.user!.id,
+              fromDate, toDate, req.user!.id,
+              fromDate, toDate, req.user!.id, req.user!.id,
+              fromDate, toDate, req.user!.id,
+              fromDate, toDate, req.user!.id,
+            ]
+          : [fromDate, toDate, fromDate, toDate, fromDate, toDate, fromDate, toDate, fromDate, toDate]
+      ),
+    ]);
+    return res.json({ reportType: type, fromDate, toDate, isDoctorScoped: doctorScoped, summary: summaryRow || {}, rxBreakdown, inpatientRows, rows });
+  }
+
+  if (type === 'inpatient-summary') {
+    const doctorScoped = isDoctorOnly(req.user!);
     const rows = await query(
-      `SELECT v.id, v.visit_number, substr(v.created_at, 1, 10) AS visit_date,
+      `SELECT a.id, a.admission_number, substr(a.admitted_at, 1, 10) AS admitted_date, substr(a.discharged_at, 1, 10) AS discharged_date,
               p.mrn, p.first_name || ' ' || p.last_name AS patient_name,
-              COALESCE(v.diagnosis_code, '-') AS diagnosis_code,
-              COALESCE(v.diagnosis_text, v.chief_complaint, 'Pending Assessment') AS diagnosis_text,
-              v.treatment_plan, v.status, v.workflow_stage, v.triage_priority,
-              COALESCE(u.full_name, 'Unassigned') AS doctor_name,
-              (SELECT COUNT(*) FROM lab_orders lo WHERE lo.visit_id = v.id) AS lab_count,
-              (SELECT COUNT(*) FROM imaging_orders io WHERE io.visit_id = v.id) AS imaging_count,
-              (SELECT COUNT(*) FROM prescriptions pr WHERE pr.visit_id = v.id) AS rx_count
-       FROM visits v
-       INNER JOIN patients p ON p.id = v.patient_id
-       LEFT JOIN users u ON u.id = v.doctor_id
-       WHERE substr(v.created_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND v.doctor_id = ?' : ''}
-       ORDER BY v.id DESC LIMIT 100`,
-      doctorScoped ? [fromDate, toDate, req.user!.id] : [fromDate, toDate]
+              w.name AS ward_name, b.room_number, b.bed_number, a.acuity_level, a.status,
+              a.admission_diagnosis, a.discharge_condition,
+              COALESCE(u_att.full_name, u_adm.full_name) AS attending_doctor_name,
+              (SELECT COUNT(*) FROM ward_rounds wr WHERE wr.admission_id = a.id) AS ward_rounds,
+              (SELECT COUNT(*) FROM prescriptions pr WHERE pr.admission_id = a.id) AS prescriptions_count,
+              (SELECT COUNT(*) FROM lab_orders lo WHERE lo.admission_id = a.id) AS lab_orders_count,
+              (SELECT COUNT(*) FROM imaging_orders io WHERE io.admission_id = a.id) AS imaging_orders_count
+       FROM admissions a
+       INNER JOIN patients p ON p.id = a.patient_id
+       INNER JOIN wards w ON w.id = a.ward_id
+       LEFT JOIN beds b ON b.id = a.bed_id
+       INNER JOIN users u_adm ON u_adm.id = a.admitting_doctor_id
+       LEFT JOIN users u_att ON u_att.id = a.attending_doctor_id
+       WHERE substr(a.admitted_at, 1, 10) BETWEEN ? AND ?${doctorScoped ? ' AND (a.admitting_doctor_id = ? OR a.attending_doctor_id = ?)' : ''}
+       ORDER BY a.id DESC LIMIT 100`,
+      doctorScoped ? [fromDate, toDate, req.user!.id, req.user!.id] : [fromDate, toDate]
     );
     return res.json({ reportType: type, fromDate, toDate, isDoctorScoped: doctorScoped, rows });
   }
@@ -13411,15 +15300,25 @@ router.post('/catalog/manage/:entity', requireAuth, requirePermission('catalog.m
     insertedId = r.insertId;
   } else if (entity === 'medicines') {
     if (!b.code?.trim() || !b.generic_name?.trim() || Number(b.unit_price) < 0) return res.status(400).json({ error: 'Code, generic_name, and valid unit_price are required.' });
+    const classification = ['otc', 'prescription_only', 'controlled'].includes(String(b.classification)) ? String(b.classification) : 'prescription_only';
+    const rxReq = classification === 'otc' ? 0 : 1;
     const r = await execute(
-      'INSERT INTO medicines (code, generic_name, strength, form, unit_price, stock_qty, reorder_level, batch_number, expiry_date) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)',
+      `INSERT INTO medicines (code, medicine_name, generic_name, brand_name, category, strength, form, unit_of_measure, purchase_price, unit_price, stock_qty, reorder_level, classification, prescription_required, active, status, batch_number, expiry_date)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 'active', ?, ?)`,
       [
         b.code.trim().toUpperCase(),
+        b.medicine_name?.trim() || `${b.generic_name.trim()} ${b.strength || ''}`.trim(),
         b.generic_name.trim(),
+        b.brand_name?.trim() || null,
+        b.category?.trim() || 'General',
         b.strength || '',
         b.form || 'Tablet',
+        b.unit_of_measure || b.form || 'Tablet',
+        Number(b.purchase_price || Number(b.unit_price) * 0.55),
         Number(b.unit_price),
         Number(b.reorder_level || 20),
+        classification,
+        rxReq,
         b.batch_number || 'INIT-01',
         b.expiry_date || '2028-12-31',
       ]
@@ -13464,9 +15363,22 @@ router.put('/catalog/manage/:entity/:id', requireAuth, requirePermission('catalo
       b.name ?? null, b.modality ?? null, b.body_region ?? null, b.price !== undefined ? Number(b.price) : null, id,
     ]);
   } else if (entity === 'medicines') {
-    await execute('UPDATE medicines SET generic_name = COALESCE(?, generic_name), strength = COALESCE(?, strength), unit_price = COALESCE(?, unit_price), reorder_level = COALESCE(?, reorder_level) WHERE id = ?', [
-      b.generic_name ?? null, b.strength ?? null, b.unit_price !== undefined ? Number(b.unit_price) : null, b.reorder_level !== undefined ? Number(b.reorder_level) : null, id,
-    ]);
+    await execute(
+      `UPDATE medicines SET medicine_name = COALESCE(?, medicine_name), generic_name = COALESCE(?, generic_name), strength = COALESCE(?, strength),
+       unit_price = COALESCE(?, unit_price), purchase_price = COALESCE(?, purchase_price), reorder_level = COALESCE(?, reorder_level),
+       classification = COALESCE(?, classification), prescription_required = COALESCE(?, prescription_required) WHERE id = ?`,
+      [
+        b.medicine_name ?? null,
+        b.generic_name ?? null,
+        b.strength ?? null,
+        b.unit_price !== undefined ? Number(b.unit_price) : null,
+        b.purchase_price !== undefined ? Number(b.purchase_price) : null,
+        b.reorder_level !== undefined ? Number(b.reorder_level) : null,
+        b.classification ?? null,
+        b.prescription_required !== undefined ? (b.prescription_required ? 1 : 0) : null,
+        id,
+      ]
+    );
   } else if (entity === 'wards') {
     await execute('UPDATE wards SET name = COALESCE(?, name), department = COALESCE(?, department), daily_tariff = COALESCE(?, daily_tariff) WHERE id = ?', [
       b.name ?? null, b.department ?? null, b.daily_tariff !== undefined ? Number(b.daily_tariff) : null, id,
@@ -13484,6 +15396,10 @@ router.put('/catalog/manage/:entity/:id', requireAuth, requirePermission('catalo
     req,
   });
   res.json({ ok: true });
+});
+
+router.use((_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
 });
 
 export default router;

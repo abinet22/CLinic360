@@ -11,7 +11,13 @@ export type ClinicEventType =
   | 'imaging:updated'
   | 'pharmacy:updated'
   | 'finance:updated'
-  | 'notification:created';
+  | 'notification:created'
+  | 'audit:updated'
+  | 'hr:updated'
+  | 'admin:updated'
+  | 'appointment:updated'
+  | 'ipd:updated'
+  | 'store:updated';
 
 interface SseClient {
   id: number;
