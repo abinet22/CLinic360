@@ -200,7 +200,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
   const [grvExpiry, setGrvExpiry] = useState(() => new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10));
   const [grvQty, setGrvQty] = useState('10');
   const [grvCost, setGrvCost] = useState('5.00');
-  const [grvApproveNow, setGrvApproveNow] = useState(true);
+  const [grvApproveNow] = useState(false);
   const [grvNotes, setGrvNotes] = useState('');
 
   // Expense state
@@ -1642,14 +1642,9 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-                  <label className="inline-flex items-center gap-2 text-slate-700 font-medium">
-                    <input
-                      type="checkbox"
-                      checked={grvApproveNow}
-                      onChange={(e) => setGrvApproveNow(e.target.checked)}
-                    />
-                    <span>Approve &amp; Post to Inventory + Supplier AP Immediately (Dr 1200 / Cr 2100)</span>
-                  </label>
+                  <span className="text-slate-600 text-xs">
+                    GRVs are saved as <strong className="font-semibold">Pending</strong> and require independent Finance/Manager approval before posting to Inventory &amp; AP.
+                  </span>
                   <button
                     type="submit"
                     className="px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-md font-medium whitespace-nowrap"

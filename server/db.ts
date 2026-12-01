@@ -1826,6 +1826,7 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'visits', 'signed_by INTEGER NULL');
   safeAddColumn(db, 'visits', 'signed_at TEXT NULL');
   safeAddColumn(db, 'visits', 'clinical_goals TEXT NULL');
+  safeAddColumn(db, 'visits', 'clinic_room_id INTEGER NULL');
   safeAddColumn(db, 'lab_orders', 'admission_id INTEGER NULL');
   safeAddColumn(db, 'lab_orders', "urgency TEXT NOT NULL DEFAULT 'routine'");
   safeAddColumn(db, 'imaging_orders', 'admission_id INTEGER NULL');
@@ -2636,6 +2637,87 @@ async function ensureExtraPermissionsAndSeeds() {
       }
     }
     await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v5_applied', '1')");
+  }
+
+  const rbacV6Applied = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'rbac_defaults_v6_applied'"
+  );
+  if (!rbacV6Applied) {
+    const v6Bindings: Record<string, string[]> = {
+      CSH: ['patient.payer.change'],
+    };
+    for (const [roleCode, permCodes] of Object.entries(v6Bindings)) {
+      const role = await queryOne<{ id: number }>('SELECT id FROM roles WHERE code = ?', [roleCode]);
+      if (!role) continue;
+      for (const pCode of permCodes) {
+        const perm = await queryOne<{ id: number }>('SELECT id FROM permissions WHERE code = ?', [pCode]);
+        if (!perm) continue;
+        const exists = await queryOne('SELECT 1 FROM role_permissions WHERE role_id = ? AND permission_id = ?', [
+          role.id,
+          perm.id,
+        ]);
+        if (!exists) {
+          await execute('INSERT INTO role_permissions (role_id, permission_id, scope) VALUES (?, ?, ?)', [
+            role.id,
+            perm.id,
+            'all',
+          ]);
+        }
+      }
+    }
+
+    const v6Revocations: Array<[string, string]> = [
+      // System Administrator (ADM): governance/config/catalog/audit/oversight only; no clinical charting, results, dispensing, or cashier payment posting
+      ['ADM', 'visit.update'],
+      ['ADM', 'visit.close'],
+      ['ADM', 'consultation.write'],
+      ['ADM', 'prescription.create'],
+      ['ADM', 'vitals.create'],
+      ['ADM', 'order.lab.create'],
+      ['ADM', 'order.imaging.create'],
+      ['ADM', 'nursing.procedure.perform'],
+      ['ADM', 'ipd.admission.create'],
+      ['ADM', 'ipd.mar.give'],
+      ['ADM', 'ipd.discharge.create'],
+      ['ADM', 'lab.sample.collect'],
+      ['ADM', 'lab.result.enter'],
+      ['ADM', 'lab.result.verify'],
+      ['ADM', 'imaging.exam.perform'],
+      ['ADM', 'imaging.report.finalise'],
+      ['ADM', 'pharmacy.dispense'],
+      ['ADM', 'pharmacy.sale.walkin'],
+      ['ADM', 'billing.payment.create'],
+      ['ADM', 'billing.shift.manage'],
+      ['ADM', 'billing.deposit.create'],
+      // Receptionist (REC): front-desk registration/appointments/visits only; no vitals or cashier payment collection
+      ['REC', 'vitals.create'],
+      ['REC', 'vitals.read'],
+      ['REC', 'billing.payment.create'],
+      ['REC', 'billing.shift.manage'],
+      ['REC', 'billing.receipt.print'],
+      ['REC', 'billing.report.own'],
+      // Cashier (CSH): billing/shifts/payments/payer requests only; no patient registration, visit creation, vitals, or OPD queue management
+      ['CSH', 'patient.create'],
+      ['CSH', 'visit.create'],
+      ['CSH', 'vitals.create'],
+      ['CSH', 'vitals.read'],
+      ['CSH', 'queue.manage'],
+      // OPD Nurse (NUR): outpatient triage/vitals/procedures only; inpatient bed & MAR belong to Ward Nurse (WRD)
+      ['NUR', 'ipd.bed.assign'],
+      ['NUR', 'ipd.mar.give'],
+      // Storekeeper (STO): procurement/GRV/store only; retail medicine pricing & catalog belong to PHA/ADM
+      ['STO', 'pharmacy.medicine.manage'],
+    ];
+    for (const [rCode, pCode] of v6Revocations) {
+      await execute(
+        `DELETE FROM role_permissions
+         WHERE role_id = (SELECT id FROM roles WHERE code = ?)
+           AND permission_id = (SELECT id FROM permissions WHERE code = ?)`,
+        [rCode, pCode]
+      );
+    }
+
+    await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v6_applied', '1')");
   }
 
   const extraSeqs: Array<[string, string, number]> = [

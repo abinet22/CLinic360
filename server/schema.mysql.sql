@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS visits (
   patient_id INT NOT NULL,
   doctor_id INT NULL,
   appointment_id INT NULL,
+  clinic_room_id INT NULL,
   visit_type VARCHAR(30) NOT NULL DEFAULT 'walk_in',
   specialty VARCHAR(80) NULL,
   consultation_invoice_id INT NULL,
