@@ -50,6 +50,7 @@ In production only a single admin (`BOOTSTRAP_ADMIN_EMAIL`, default `admin@clini
 | `npm run build` | Build the frontend into `dist/` |
 | `npm start` | Run the server; with `NODE_ENV=production` it serves `dist/` |
 | `npm run lint` | Type-check with `tsc --noEmit` |
+| `npm test` | Run the API tests (real server, throwaway SQLite DB; see `tests/README.md`) |
 | `npm run clean` | Remove build output |
 
 Production run:
