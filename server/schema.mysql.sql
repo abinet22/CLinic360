@@ -307,6 +307,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   paid_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   status VARCHAR(30) NOT NULL DEFAULT 'unpaid',
   notes VARCHAR(255) NULL,
+  admission_id INT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   created_by INT NULL,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -524,6 +525,22 @@ CREATE TABLE IF NOT EXISTS admissions (
   status ENUM('ordered','admitted','discharge_ordered','cleared','discharged') NOT NULL DEFAULT 'ordered',
   admitted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   discharged_at DATETIME NULL,
+  estimated_total DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  deposit_required DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  estimate_note VARCHAR(255) NULL,
+  estimate_set_by INT NULL,
+  deposit_waiver_reason VARCHAR(255) NULL,
+  bill_status VARCHAR(20) NOT NULL DEFAULT 'open',
+  bill_submitted_by INT NULL,
+  bill_submitted_at DATETIME NULL,
+  bill_finalized_by INT NULL,
+  bill_finalized_at DATETIME NULL,
+  bill_total DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  bill_balance_due DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  bill_refund_due DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  bill_refunded_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  bill_refunded_by INT NULL,
+  bill_refunded_at DATETIME NULL,
   INDEX idx_admissions_patient_status (patient_id, status),
   FOREIGN KEY (patient_id) REFERENCES patients(id),
   FOREIGN KEY (ward_id) REFERENCES wards(id)
@@ -710,7 +727,35 @@ CREATE TABLE IF NOT EXISTS stock_adjustments (
   decided_by INT NULL,
   decided_at DATETIME NULL,
   decision_note VARCHAR(255) NULL,
-  journal_entry_id INT NULL
+  journal_entry_id INT NULL,
+  count_id INT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS stock_counts (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  count_number VARCHAR(32) NOT NULL UNIQUE,
+  location VARCHAR(40) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'submitted',
+  note VARCHAR(255) NULL,
+  line_count INT NOT NULL DEFAULT 0,
+  variance_count INT NOT NULL DEFAULT 0,
+  variance_value DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  counted_by INT NOT NULL,
+  counted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  decided_by INT NULL,
+  decided_at DATETIME NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS stock_count_lines (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  count_id INT NOT NULL,
+  batch_id INT NOT NULL,
+  item_id INT NOT NULL,
+  system_qty INT NOT NULL,
+  counted_qty INT NOT NULL,
+  unit_cost DECIMAL(12,4) NOT NULL DEFAULT 0,
+  adjustment_id INT NULL,
+  INDEX idx_count_lines_count (count_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS department_consumptions (

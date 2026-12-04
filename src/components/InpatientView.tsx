@@ -32,6 +32,8 @@ import type {
 } from '../types';
 import { PrintDocumentModal, type PrintDocRequest } from './PrintDocumentModal';
 import { WardOccupancyChart } from './WardOccupancyChart';
+import { IpdBillingModal } from './IpdBillingModal';
+import { StockCountPanel } from './StockCountPanel';
 import {
   RxActionModal,
   RxInlineActions,
@@ -45,7 +47,10 @@ interface InpatientViewProps {
 }
 
 export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) => {
-  const [subTab, setSubTab] = useState<'beds' | 'admissions' | 'mar'>('beds');
+  const [subTab, setSubTab] = useState<'beds' | 'admissions' | 'mar' | 'ward-stock'>('beds');
+  const [billingAdmissionId, setBillingAdmissionId] = useState<number | null>(null);
+  const [depositWaiverReason, setDepositWaiverReason] = useState('');
+  const [depositBlocked, setDepositBlocked] = useState('');
   const [wards, setWards] = useState<Ward[]>([]);
   const [beds, setBeds] = useState<Bed[]>([]);
   const [admissions, setAdmissions] = useState<Admission[]>([]);
@@ -159,6 +164,10 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
   const canOrderDischarge = user.permissions.includes('ipd.discharge.create');
   const canClearDischarge = user.permissions.includes('ipd.discharge.clear');
   const canBillBed = user.permissions.includes('ipd.bed.bill');
+  const canCountWardStock =
+    user.permissions.includes('store.count.submit') ||
+    user.permissions.includes('accounting.ledger.manage') ||
+    user.permissions.includes('accounting.expense.approve');
   const canWriteRounds = canCreateAdmission || user.permissions.includes('visit.update');
   const canOrderIpdMeds = canCreateAdmission || user.permissions.includes('prescription.create');
   const canOrderLab = user.permissions.includes('order.lab.create');
@@ -536,14 +545,21 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
     try {
       await apiFetch(`/api/ipd/admissions/${assignTarget.id}/assign-bed`, {
         method: 'POST',
-        body: JSON.stringify({ bed_id: Number(selectedBedId) }),
+        body: JSON.stringify({
+          bed_id: Number(selectedBedId),
+          deposit_waiver_reason: depositWaiverReason.trim() || undefined,
+        }),
       });
       onNotify(`Bed assigned for ${assignTarget.admission_number}`, 'success');
       setAssignTarget(null);
       setSelectedBedId('');
+      setDepositWaiverReason('');
+      setDepositBlocked('');
       loadIpd();
     } catch (err) {
-      onNotify((err as Error).message, 'error');
+      const msg = (err as Error).message;
+      if (msg.toLowerCase().includes('deposit')) setDepositBlocked(msg);
+      onNotify(msg, 'error');
     }
   }
 
@@ -672,6 +688,16 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
           >
             Inpatient MAR ({dueMarCount} due)
           </button>
+          {canCountWardStock && (
+            <button
+              onClick={() => setSubTab('ward-stock')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                subTab === 'ward-stock' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Ward Stock Count
+            </button>
+          )}
         </div>
 
         {canCreateAdmission && (
@@ -985,6 +1011,13 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                           <span>Chart</span>
                         </button>
                         <button
+                          onClick={() => setBillingAdmissionId(adm.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-800 border border-teal-200 hover:bg-teal-50 rounded"
+                        >
+                          <DollarSign className="w-3 h-3" />
+                          <span>Bill &amp; Deposit</span>
+                        </button>
+                        <button
                           onClick={() => setPrintRequest({ type: 'ipd_statement', admissionId: adm.id })}
                           className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded"
                         >
@@ -1017,6 +1050,8 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                           <button
                             onClick={() => {
                               setAssignTarget(adm);
+                              setDepositBlocked('');
+                              setDepositWaiverReason('');
                               const matchBed =
                                 vacantBeds.find((b) => b.ward_id === adm.ward_id) || vacantBeds[0];
                               setSelectedBedId(matchBed ? String(matchBed.id) : '');
@@ -1053,6 +1088,18 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
       )}
 
       {/* Medication Administration Record (MAR) */}
+      {subTab === 'ward-stock' && <StockCountPanel user={user} onNotify={onNotify} fixedLocation="ward" />}
+
+      {billingAdmissionId != null && (
+        <IpdBillingModal
+          admissionId={billingAdmissionId}
+          user={user}
+          onNotify={onNotify}
+          onClose={() => setBillingAdmissionId(null)}
+          onChanged={loadIpd}
+        />
+      )}
+
       {subTab === 'mar' && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           {mar.length === 0 ? (
@@ -1259,6 +1306,18 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                   ))}
                 </select>
               </div>
+              {depositBlocked && (
+                <div className="space-y-1.5">
+                  <p className="px-3 py-2 text-xs bg-amber-50 border border-amber-200 rounded text-amber-800">{depositBlocked}</p>
+                  <label className="block text-xs font-medium text-slate-700">Emergency: bed now without the deposit (reason is audited and sent to managers)</label>
+                  <input
+                    value={depositWaiverReason}
+                    onChange={(e) => setDepositWaiverReason(e.target.value)}
+                    placeholder="e.g. Unconscious RTA patient, family on the way"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                  />
+                </div>
+              )}
               <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
                 <button type="button" onClick={() => setAssignTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-md">
                   Cancel

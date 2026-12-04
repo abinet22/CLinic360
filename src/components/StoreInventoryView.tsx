@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { StockCountPanel } from './StockCountPanel';
 import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type {
@@ -35,7 +36,7 @@ interface StoreInventoryViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
-type StoreTab = 'stock' | 'catalog' | 'grn' | 'transfers' | 'expiry' | 'reports';
+type StoreTab = 'stock' | 'catalog' | 'grn' | 'transfers' | 'expiry' | 'counts' | 'reports';
 type ReportTab = 'balance' | 'valuation' | 'expiry' | 'consumption';
 
 export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, onNotify }) => {
@@ -648,6 +649,15 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
             <BarChart3 className="w-3.5 h-3.5" />
             <span>Inventory Reports</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('counts')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              subTab === 'counts' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Stock Counts</span>
+          </button>
         </div>
 
         {canCreateMaster && (
@@ -666,6 +676,10 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
           </div>
         )}
       </div>
+
+      {subTab === 'counts' && (
+        <StockCountPanel user={user} onNotify={onNotify} locations={locations.map((l) => ({ code: l.code, name: l.name }))} />
+      )}
 
       {/* 1. STOCK LEVELS & BATCHES */}
       {subTab === 'stock' && (

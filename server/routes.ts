@@ -8823,79 +8823,341 @@ router.post('/store/adjustments', requireAuth, requirePermission('store.expiry.m
   res.status(201).json({ id: ins.insertId, status: 'pending' });
 });
 
+type AdjustmentDecisionResult =
+  | { ok: true; status: 'approved' | 'rejected'; delta?: number; value?: number }
+  | { ok: false; error: string; httpStatus: number };
+
+// Runs inside the caller's transaction. Applies or rejects one pending stock count adjustment.
+async function decideStockAdjustment(
+  id: number,
+  decision: 'approved' | 'rejected',
+  decisionNote: string | null,
+  user: NonNullable<AuthRequest['user']>,
+  req: AuthRequest
+): Promise<AdjustmentDecisionResult> {
+  const adj = await queryOne<{ id: number; batch_id: number; item_id: number; location: string; system_qty: number; counted_qty: number; unit_cost: number; status: string; requested_by: number; reason: string }>(
+    'SELECT * FROM stock_adjustments WHERE id = ?',
+    [id]
+  );
+  if (!adj) return { ok: false as const, error: 'Adjustment not found.', httpStatus: 404 };
+  if (adj.status !== 'pending') return { ok: false as const, error: `Adjustment is already ${adj.status}.`, httpStatus: 409 };
+  if (Number(adj.requested_by) === user.id) {
+    return { ok: false as const, error: 'Segregation of duties: you cannot approve your own stock count.', httpStatus: 403 };
+  }
+  if (decision === 'rejected') {
+    await execute("UPDATE stock_adjustments SET status = 'rejected', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?", [user.id, nowSql(), decisionNote || null, id]);
+    return { ok: true as const, status: 'rejected' };
+  }
+  const batch = await queryOne<{ id: number; qty_on_hand: number }>('SELECT id, qty_on_hand FROM stock_batches WHERE id = ?', [adj.batch_id]);
+  if (!batch) return { ok: false as const, error: 'Stock batch no longer exists.', httpStatus: 404 };
+  if (Number(batch.qty_on_hand) !== Number(adj.system_qty)) {
+    return { ok: false as const, error: 'Stock moved since the count was taken. Reject this adjustment and count again.', httpStatus: 409 };
+  }
+  const delta = Number(adj.counted_qty) - Number(adj.system_qty);
+  const value = Number((Math.abs(delta) * Number(adj.unit_cost || 0)).toFixed(2));
+  let jeId: number | null = null;
+  if (value > 0) {
+    const je = await postJournalEntry({
+      sourceType: 'stock_adjustment',
+      sourceId: id,
+      description: `Stock count adjustment #${id} (${delta > 0 ? 'gain' : 'loss'})`,
+      postedBy: user.id,
+      lines:
+        delta < 0
+          ? [
+              { accountCode: '5020', debit: value, memo: `Count shortage ${Math.abs(delta)} units: ${adj.reason}` },
+              { accountCode: '1200', credit: value, memo: `Batch #${adj.batch_id}` },
+            ]
+          : [
+              { accountCode: '1200', debit: value, memo: `Batch #${adj.batch_id}` },
+              { accountCode: '5020', credit: value, memo: `Count surplus ${delta} units: ${adj.reason}` },
+            ],
+    });
+    jeId = je.entryId;
+  }
+  await execute(
+    "UPDATE stock_batches SET qty_on_hand = ?, status = CASE WHEN ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ?",
+    [adj.counted_qty, adj.counted_qty, adj.batch_id]
+  );
+  await execute(
+    `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
+     VALUES (?, ?, ?, 'count_adjustment', ?, ?, ?, 'stock_adjustment', ?, ?, ?)`,
+    [adj.item_id, adj.batch_id, adj.location, delta, Number(adj.unit_cost || 0), delta < 0 ? -value : value, id, jeId, user.id]
+  );
+  await execute("UPDATE stock_adjustments SET status = 'approved', decided_by = ?, decided_at = ?, decision_note = ?, journal_entry_id = ? WHERE id = ?", [user.id, nowSql(), decisionNote || null, jeId, id]);
+  if (adj.location === 'dispensary') {
+    const si = await queryOne<{ medicine_id: number | null }>('SELECT medicine_id FROM store_items WHERE id = ?', [adj.item_id]);
+    if (si?.medicine_id) await syncMedicineFromBatches(si.medicine_id);
+  }
+  await writeAuditLog({
+    user,
+    action: 'store.adjustment.approve',
+    entityType: 'stock_adjustment',
+    entityId: id,
+    after: { delta, value, journalEntryId: jeId },
+    req,
+  });
+  return { ok: true as const, status: 'approved', delta, value };
+}
+
 router.post('/store/adjustments/:id/decide', requireAuth, requirePermission('accounting.ledger.manage', 'accounting.expense.approve'), async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
   const { decision, decision_note } = req.body || {};
   if (!['approved', 'rejected'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or rejected.' });
-  const result = await withTransaction(async () => {
-    const adj = await queryOne<{ id: number; batch_id: number; item_id: number; location: string; system_qty: number; counted_qty: number; unit_cost: number; status: string; requested_by: number; reason: string }>(
-      'SELECT * FROM stock_adjustments WHERE id = ?',
-      [id]
-    );
-    if (!adj) return { ok: false as const, error: 'Adjustment not found.', httpStatus: 404 };
-    if (adj.status !== 'pending') return { ok: false as const, error: `Adjustment is already ${adj.status}.`, httpStatus: 409 };
-    if (Number(adj.requested_by) === req.user!.id) {
-      return { ok: false as const, error: 'Segregation of duties: you cannot approve your own stock count.', httpStatus: 403 };
-    }
-    if (decision === 'rejected') {
-      await execute("UPDATE stock_adjustments SET status = 'rejected', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?", [req.user!.id, nowSql(), decision_note || null, id]);
-      return { ok: true as const, status: 'rejected' };
-    }
-    const batch = await queryOne<{ id: number; qty_on_hand: number }>('SELECT id, qty_on_hand FROM stock_batches WHERE id = ?', [adj.batch_id]);
-    if (!batch) return { ok: false as const, error: 'Stock batch no longer exists.', httpStatus: 404 };
-    if (Number(batch.qty_on_hand) !== Number(adj.system_qty)) {
-      return { ok: false as const, error: 'Stock moved since the count was taken. Reject this adjustment and count again.', httpStatus: 409 };
-    }
-    const delta = Number(adj.counted_qty) - Number(adj.system_qty);
-    const value = Number((Math.abs(delta) * Number(adj.unit_cost || 0)).toFixed(2));
-    let jeId: number | null = null;
-    if (value > 0) {
-      const je = await postJournalEntry({
-        sourceType: 'stock_adjustment',
-        sourceId: id,
-        description: `Stock count adjustment #${id} (${delta > 0 ? 'gain' : 'loss'})`,
-        postedBy: req.user!.id,
-        lines:
-          delta < 0
-            ? [
-                { accountCode: '5020', debit: value, memo: `Count shortage ${Math.abs(delta)} units: ${adj.reason}` },
-                { accountCode: '1200', credit: value, memo: `Batch #${adj.batch_id}` },
-              ]
-            : [
-                { accountCode: '1200', debit: value, memo: `Batch #${adj.batch_id}` },
-                { accountCode: '5020', credit: value, memo: `Count surplus ${delta} units: ${adj.reason}` },
-              ],
-      });
-      jeId = je.entryId;
-    }
-    await execute(
-      "UPDATE stock_batches SET qty_on_hand = ?, status = CASE WHEN ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ?",
-      [adj.counted_qty, adj.counted_qty, adj.batch_id]
-    );
-    await execute(
-      `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
-       VALUES (?, ?, ?, 'count_adjustment', ?, ?, ?, 'stock_adjustment', ?, ?, ?)`,
-      [adj.item_id, adj.batch_id, adj.location, delta, Number(adj.unit_cost || 0), delta < 0 ? -value : value, id, jeId, req.user!.id]
-    );
-    await execute("UPDATE stock_adjustments SET status = 'approved', decided_by = ?, decided_at = ?, decision_note = ?, journal_entry_id = ? WHERE id = ?", [req.user!.id, nowSql(), decision_note || null, jeId, id]);
-    if (adj.location === 'dispensary') {
-      const si = await queryOne<{ medicine_id: number | null }>('SELECT medicine_id FROM store_items WHERE id = ?', [adj.item_id]);
-      if (si?.medicine_id) await syncMedicineFromBatches(si.medicine_id);
-    }
-    await writeAuditLog({
-      user: req.user,
-      action: 'store.adjustment.approve',
-      entityType: 'stock_adjustment',
-      entityId: id,
-      after: { delta, value, journalEntryId: jeId },
-      req,
-    });
-    return { ok: true as const, status: 'approved', delta, value };
-  });
+  const result = await withTransaction(() => decideStockAdjustment(id, decision, decision_note || null, req.user!, req));
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
   broadcastClinicEvent('store:updated', { adjustmentId: id });
   res.json(result);
 });
+
+// ---------------------------------------------------------------------------
+// Physical stock counts (ward first). A count is blind: the counter sees batches
+// but not system quantities. Each variance becomes a pending stock_adjustment that
+// Finance approves (maker-checker), which posts the 5020/1200 journal.
+// ---------------------------------------------------------------------------
+function canCountLocation(user: NonNullable<AuthRequest['user']>, location: string): boolean {
+  if (hasPermission(user, 'store.expiry.manage') || hasPermission(user, 'store.requisition.issue')) return true;
+  if (!hasPermission(user, 'store.count.submit')) return false;
+  // Department counters may count their own sub-stores, never Main Store or Dispensary.
+  return location !== 'main_store' && location !== 'dispensary';
+}
+
+router.get(
+  '/store/counts/sheet',
+  requireAuth,
+  requirePermission('store.count.submit', 'store.expiry.manage', 'store.requisition.issue'),
+  async (req: AuthRequest, res: Response) => {
+    const location = String(req.query.location || 'ward').trim();
+    if (!canCountLocation(req.user!, location)) {
+      return res.status(403).json({ error: 'You can only count your own department or ward store.' });
+    }
+    const loc = await queryOne<{ code: string; name: string }>('SELECT code, name FROM inventory_locations WHERE code = ? AND active = 1', [location]);
+    if (!loc) return res.status(404).json({ error: 'Unknown store location.' });
+    const lines = await query(
+      `SELECT sb.id AS batch_id, sb.batch_number, sb.expiry_date, si.id AS item_id, si.code AS item_code, si.name AS item_name, si.unit,
+              (SELECT COUNT(*) FROM stock_adjustments sa WHERE sa.batch_id = sb.id AND sa.status = 'pending') AS pending_adjustments
+       FROM stock_batches sb
+       INNER JOIN store_items si ON si.id = sb.item_id
+       WHERE sb.location = ? AND sb.status IN ('active','depleted') AND (sb.qty_on_hand > 0 OR sb.status = 'active')
+       ORDER BY si.name ASC, COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`,
+      [loc.code]
+    );
+    res.json({ location: loc, lines });
+  }
+);
+
+router.get(
+  '/store/counts',
+  requireAuth,
+  requirePermission('store.count.submit', 'store.item.read', 'accounting.ledger.manage', 'accounting.expense.approve'),
+  async (req: AuthRequest, res: Response) => {
+    const location = req.query.location ? String(req.query.location).trim() : '';
+    const rows = await query(
+      `SELECT sc.*, u.full_name AS counted_by_name, du.full_name AS decided_by_name, il.name AS location_name,
+              (SELECT COUNT(*) FROM stock_adjustments sa WHERE sa.count_id = sc.id AND sa.status = 'pending') AS pending_count
+       FROM stock_counts sc
+       LEFT JOIN users u ON u.id = sc.counted_by
+       LEFT JOIN users du ON du.id = sc.decided_by
+       LEFT JOIN inventory_locations il ON il.code = sc.location
+       ${location ? 'WHERE sc.location = ?' : ''}
+       ORDER BY sc.id DESC LIMIT 100`,
+      location ? [location] : []
+    );
+    res.json({ counts: rows });
+  }
+);
+
+router.get(
+  '/store/counts/:id',
+  requireAuth,
+  requirePermission('store.count.submit', 'store.item.read', 'accounting.ledger.manage', 'accounting.expense.approve'),
+  async (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const count = await queryOne<Record<string, unknown>>(
+      `SELECT sc.*, u.full_name AS counted_by_name, il.name AS location_name
+       FROM stock_counts sc LEFT JOIN users u ON u.id = sc.counted_by LEFT JOIN inventory_locations il ON il.code = sc.location
+       WHERE sc.id = ?`,
+      [id]
+    );
+    if (!count) return res.status(404).json({ error: 'Stock count not found.' });
+    const lines = await query(
+      `SELECT scl.*, si.code AS item_code, si.name AS item_name, sb.batch_number, sb.expiry_date,
+              (scl.counted_qty - scl.system_qty) AS variance,
+              ROUND((scl.counted_qty - scl.system_qty) * scl.unit_cost, 2) AS variance_value,
+              sa.status AS adjustment_status, sa.decision_note
+       FROM stock_count_lines scl
+       INNER JOIN store_items si ON si.id = scl.item_id
+       INNER JOIN stock_batches sb ON sb.id = scl.batch_id
+       LEFT JOIN stock_adjustments sa ON sa.id = scl.adjustment_id
+       WHERE scl.count_id = ?
+       ORDER BY CASE WHEN scl.counted_qty <> scl.system_qty THEN 0 ELSE 1 END, si.name ASC`,
+      [id]
+    );
+    res.json({ count, lines });
+  }
+);
+
+router.post(
+  '/store/counts',
+  requireAuth,
+  requirePermission('store.count.submit', 'store.expiry.manage', 'store.requisition.issue'),
+  async (req: AuthRequest, res: Response) => {
+    const { location, lines, note } = req.body || {};
+    const loc = String(location || '').trim();
+    if (!loc || !Array.isArray(lines) || lines.length === 0) {
+      return res.status(400).json({ error: 'Location and at least one counted line are required.' });
+    }
+    if (!canCountLocation(req.user!, loc)) {
+      return res.status(403).json({ error: 'You can only count your own department or ward store.' });
+    }
+    const seen = new Set<number>();
+    const clean: Array<{ batchId: number; counted: number }> = [];
+    for (const l of lines) {
+      const batchId = Number(l?.batch_id);
+      const counted = Number(l?.counted_qty);
+      if (!Number.isInteger(batchId) || !Number.isInteger(counted) || counted < 0) {
+        return res.status(400).json({ error: 'Each line needs a batch and a whole, non-negative counted quantity.' });
+      }
+      if (seen.has(batchId)) return res.status(400).json({ error: `Batch #${batchId} appears more than once.` });
+      seen.add(batchId);
+      clean.push({ batchId, counted });
+    }
+
+    const result = await withTransaction(async () => {
+      const locRow = await queryOne<{ code: string; name: string }>('SELECT code, name FROM inventory_locations WHERE code = ? AND active = 1', [loc]);
+      if (!locRow) return { ok: false as const, error: 'Unknown store location.', httpStatus: 404 };
+      const countNumber = await nextSequence('SC');
+      const reasonBase = `Stock count ${countNumber}${note ? `: ${String(note).trim().slice(0, 180)}` : ''}`;
+      const cRes = await execute(
+        "INSERT INTO stock_counts (count_number, location, status, note, counted_by) VALUES (?, ?, 'submitted', ?, ?)",
+        [countNumber, locRow.code, note ? String(note).trim().slice(0, 250) : null, req.user!.id]
+      );
+      const countId = cRes.insertId;
+      let varianceCount = 0;
+      let varianceValue = 0;
+      for (const l of clean) {
+        const batch = await queryOne<{ id: number; item_id: number; location: string; qty_on_hand: number; unit_cost: number; status: string }>(
+          'SELECT id, item_id, location, qty_on_hand, unit_cost, status FROM stock_batches WHERE id = ?',
+          [l.batchId]
+        );
+        if (!batch || batch.location !== locRow.code) {
+          return { ok: false as const, error: `Batch #${l.batchId} is not stocked at ${locRow.name}.`, httpStatus: 400 };
+        }
+        if (batch.status === 'blocked_expired') {
+          return { ok: false as const, error: `Batch #${l.batchId} is blocked and cannot be counted.`, httpStatus: 409 };
+        }
+        const pending = await queryOne<{ id: number }>("SELECT id FROM stock_adjustments WHERE batch_id = ? AND status = 'pending' LIMIT 1", [batch.id]);
+        if (pending) {
+          return { ok: false as const, error: `Batch #${batch.id} already has a count waiting for Finance approval.`, httpStatus: 409 };
+        }
+        const systemQty = Number(batch.qty_on_hand);
+        const unitCost = Number(batch.unit_cost || 0);
+        let adjustmentId: number | null = null;
+        if (l.counted !== systemQty) {
+          const aRes = await execute(
+            `INSERT INTO stock_adjustments (batch_id, item_id, location, system_qty, counted_qty, unit_cost, reason, status, requested_by, count_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+            [batch.id, batch.item_id, batch.location, systemQty, l.counted, unitCost, reasonBase, req.user!.id, countId]
+          );
+          adjustmentId = aRes.insertId;
+          varianceCount += 1;
+          varianceValue = Number((varianceValue + (l.counted - systemQty) * unitCost).toFixed(2));
+        }
+        await execute(
+          'INSERT INTO stock_count_lines (count_id, batch_id, item_id, system_qty, counted_qty, unit_cost, adjustment_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [countId, batch.id, batch.item_id, systemQty, l.counted, unitCost, adjustmentId]
+        );
+      }
+      const status = varianceCount > 0 ? 'submitted' : 'closed';
+      await execute('UPDATE stock_counts SET line_count = ?, variance_count = ?, variance_value = ?, status = ? WHERE id = ?', [
+        clean.length,
+        varianceCount,
+        varianceValue,
+        status,
+        countId,
+      ]);
+      if (varianceCount > 0) {
+        await createNotification({
+          targetRole: 'ACC',
+          title: 'Stock Count Awaiting Approval',
+          message: `${countNumber} (${locRow.name}): ${varianceCount} variance line(s), net ${varianceValue.toFixed(2)}.`,
+          severity: 'warning',
+          entityType: 'stock_count',
+          entityId: countId,
+        });
+      }
+      await writeAuditLog({
+        user: req.user,
+        action: 'store.count.submit',
+        entityType: 'stock_count',
+        entityId: countId,
+        after: { countNumber, location: locRow.code, lines: clean.length, varianceCount, varianceValue },
+        req,
+      });
+      return { ok: true as const, id: countId, countNumber, status, lineCount: clean.length, varianceCount, varianceValue };
+    });
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    res.status(201).json(result);
+  }
+);
+
+router.post(
+  '/store/counts/:id/decide',
+  requireAuth,
+  requirePermission('accounting.ledger.manage', 'accounting.expense.approve'),
+  async (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const { decision, decision_note } = req.body || {};
+    if (!['approved', 'rejected'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or rejected.' });
+    const result = await withTransaction(async () => {
+      const count = await queryOne<{ id: number; count_number: string; status: string; counted_by: number }>('SELECT * FROM stock_counts WHERE id = ?', [id]);
+      if (!count) return { ok: false as const, error: 'Stock count not found.', httpStatus: 404 };
+      if (count.status !== 'submitted') return { ok: false as const, error: `Stock count is already ${count.status}.`, httpStatus: 409 };
+      if (Number(count.counted_by) === req.user!.id) {
+        return { ok: false as const, error: 'Segregation of duties: you cannot approve your own stock count.', httpStatus: 403 };
+      }
+      const pending = await query<{ id: number }>("SELECT id FROM stock_adjustments WHERE count_id = ? AND status = 'pending' ORDER BY id ASC", [id]);
+      let applied = 0;
+      let stale = 0;
+      for (const p of pending) {
+        const r = await decideStockAdjustment(p.id, decision, decision_note || null, req.user!, req);
+        if (r.ok) {
+          applied += 1;
+        } else if (r.httpStatus === 409) {
+          // Stock moved after the count (a dose was charged, an issue arrived). Mark the line for recount.
+          await execute("UPDATE stock_adjustments SET status = 'stale', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?", [
+            req.user!.id,
+            nowSql(),
+            'Stock moved after the count; recount this batch.',
+            p.id,
+          ]);
+          stale += 1;
+        } else {
+          return { ok: false as const, error: r.error, httpStatus: r.httpStatus };
+        }
+      }
+      await execute("UPDATE stock_counts SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?", [
+        decision === 'approved' ? 'approved' : 'rejected',
+        req.user!.id,
+        nowSql(),
+        id,
+      ]);
+      await writeAuditLog({
+        user: req.user,
+        action: decision === 'approved' ? 'store.count.approve' : 'store.count.reject',
+        entityType: 'stock_count',
+        entityId: id,
+        after: { countNumber: count.count_number, applied, stale },
+        reason: decision_note || null,
+        req,
+      });
+      return { ok: true as const, status: decision, applied, stale };
+    });
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('store:updated', { stockCountId: id });
+    res.json(result);
+  }
+);
 
 router.post(
   '/store/consumptions',
@@ -9587,144 +9849,165 @@ router.get('/ipd/admissions/:id/statement', requireAuth, requirePermission('ipd.
   });
 });
 
+// Moves unused patient deposits onto one self-pay invoice (oldest deposit first).
+// Runs inside the caller's transaction. Returns the amount applied.
+async function applyDepositsToInvoice(invoiceId: number, userId: number): Promise<number> {
+  const inv = await queryOne<{ id: number; invoice_number: string; patient_id: number | null; payer_type: string; total_amount: number; paid_amount: number; status: string }>(
+    'SELECT id, invoice_number, patient_id, payer_type, total_amount, paid_amount, status FROM invoices WHERE id = ?',
+    [invoiceId]
+  );
+  if (!inv || !inv.patient_id || inv.payer_type !== 'self-pay' || !['unpaid', 'partial'].includes(inv.status)) return 0;
+  let remDue = Number((Number(inv.total_amount) - Number(inv.paid_amount)).toFixed(2));
+  if (remDue <= 0) return 0;
+  const activeDeps = await query<{ id: number; remaining_amount: number }>(
+    "SELECT id, remaining_amount FROM patient_deposits WHERE patient_id = ? AND status = 'active' AND remaining_amount > 0 ORDER BY id ASC",
+    [inv.patient_id]
+  );
+  let applied = 0;
+  for (const dep of activeDeps) {
+    if (remDue <= 0) break;
+    const take = Number(Math.min(remDue, Number(dep.remaining_amount)).toFixed(2));
+    const depLeft = Number((Number(dep.remaining_amount) - take).toFixed(2));
+    await execute("UPDATE patient_deposits SET remaining_amount = ?, status = CASE WHEN ? <= 0 THEN 'applied' ELSE 'active' END WHERE id = ?", [
+      depLeft,
+      depLeft,
+      dep.id,
+    ]);
+    applied = Number((applied + take).toFixed(2));
+    remDue = Number((remDue - take).toFixed(2));
+  }
+  if (applied <= 0) return 0;
+  const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
+  await execute('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?', [
+    newPaid,
+    newPaid >= Number(inv.total_amount) - 0.01 ? 'paid' : 'partial',
+    inv.id,
+  ]);
+  await postJournalEntry({
+    sourceType: 'deposit_apply',
+    sourceId: inv.id,
+    description: `Deposit applied to ${inv.invoice_number}`,
+    postedBy: userId,
+    lines: [
+      { accountCode: '2010', debit: applied, memo: inv.invoice_number },
+      { accountCode: '1150', credit: applied, memo: 'Receivable offset' },
+    ],
+  });
+  return applied;
+}
+
+type BedAccrualResult =
+  | { ok: true; invoiceNumber: string | null; daysToBill: number; total: number; depositApplied: number }
+  | { ok: false; error: string; httpStatus: number };
+
+// Runs inside the caller's transaction. Posts unbilled (or requested) bed days as one invoice.
+async function accrueBedCharges(
+  admId: number,
+  requestedDays: number | null,
+  req: AuthRequest,
+  opts: { onlyUnbilled?: boolean } = {}
+): Promise<BedAccrualResult> {
+  const adm = await queryOne<{
+    id: number;
+    admission_number: string;
+    patient_id: number;
+    visit_id: number | null;
+    status: string;
+    bed_days_billed: number;
+    admitted_at: string;
+    daily_tariff: number;
+    ward_name: string;
+    patient_type: string;
+    payer_name: string | null;
+    bill_status: string;
+  }>(
+    `SELECT a.*, w.daily_tariff, w.name AS ward_name, p.patient_type, p.payer_name
+     FROM admissions a
+     INNER JOIN wards w ON w.id = a.ward_id
+     INNER JOIN patients p ON p.id = a.patient_id
+     WHERE a.id = ?`,
+    [admId]
+  );
+  if (!adm) return { ok: false as const, error: 'Admission not found', httpStatus: 404 };
+  if (adm.status === 'discharged' || (adm.bill_status || 'open') !== 'open') {
+    return { ok: false as const, error: 'Cannot add bed charges after the ward has submitted the discharge bill.', httpStatus: 409 };
+  }
+
+  const daysStayed = Math.max(1, Math.ceil((Date.now() - new Date(adm.admitted_at).getTime()) / 86400000));
+  const defaultUnbilled = Math.max(1, daysStayed - Number(adm.bed_days_billed || 0));
+  const daysToBill = requestedDays && requestedDays > 0 ? requestedDays : defaultUnbilled;
+  if (opts.onlyUnbilled && daysStayed - Number(adm.bed_days_billed || 0) <= 0) {
+    return { ok: true as const, invoiceNumber: null, daysToBill: 0, total: 0, depositApplied: 0 };
+  }
+
+  const total = adm.patient_type === 'exempt' ? 0 : Number((daysToBill * Number(adm.daily_tariff)).toFixed(2));
+  const invNum = await nextSequence('INV');
+  const baseStatus =
+    adm.patient_type === 'insurance' || adm.patient_type === 'credit'
+      ? 'credit_billed'
+      : adm.patient_type === 'exempt'
+        ? 'paid'
+        : 'unpaid';
+
+  const invRes = await execute(
+    `INSERT INTO invoices (invoice_number, patient_id, visit_id, admission_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    [
+      invNum,
+      adm.patient_id,
+      adm.visit_id,
+      adm.id,
+      adm.patient_type,
+      adm.payer_name,
+      total,
+      total,
+      baseStatus === 'paid' ? total : 0,
+      baseStatus,
+      `Inpatient bed tariff (${adm.admission_number})`,
+      req.user!.id,
+    ]
+  );
+  await execute(
+    "INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, 'IPD-BED', ?, 'bed', ?, ?, ?)",
+    [invRes.insertId, `${adm.ward_name} Bed Stay (${daysToBill} day${daysToBill > 1 ? 's' : ''})`, daysToBill, adm.daily_tariff, total]
+  );
+
+  if (total > 0) {
+    await postInvoiceAccrualJE({
+      invoiceId: invRes.insertId,
+      invoiceNumber: invNum,
+      payerType: adm.patient_type,
+      totalAmount: total,
+      postedBy: req.user!.id,
+      sourceType: 'ipd_bed',
+      description: `Inpatient bed charge ${adm.admission_number} (${daysToBill}d)`,
+    });
+  }
+  const depositApplied = baseStatus === 'unpaid' ? await applyDepositsToInvoice(invRes.insertId, req.user!.id) : 0;
+
+  await execute('UPDATE admissions SET bed_days_billed = bed_days_billed + ?, last_bed_billed_at = ? WHERE id = ?', [
+    daysToBill,
+    nowSql(),
+    admId,
+  ]);
+
+  await writeAuditLog({
+    user: req.user,
+    action: 'ipd.bed.bill',
+    entityType: 'admission',
+    entityId: admId,
+    patientId: adm.patient_id,
+    after: { invoiceNumber: invNum, daysToBill, total, depositApplied },
+    req,
+  });
+
+  return { ok: true as const, invoiceNumber: invNum, daysToBill, total, depositApplied };
+}
+
 router.post('/ipd/admissions/:id/accrue-bed', requireAuth, requirePermission('ipd.bed.bill'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
   const requestedDays = req.body?.days ? Number(req.body.days) : null;
-
-  const result = await withTransaction(async () => {
-    const adm = await queryOne<{
-      id: number;
-      admission_number: string;
-      patient_id: number;
-      visit_id: number | null;
-      status: string;
-      bed_days_billed: number;
-      admitted_at: string;
-      daily_tariff: number;
-      ward_name: string;
-      patient_type: string;
-      payer_name: string | null;
-    }>(
-      `SELECT a.*, w.daily_tariff, w.name AS ward_name, p.patient_type, p.payer_name
-       FROM admissions a
-       INNER JOIN wards w ON w.id = a.ward_id
-       INNER JOIN patients p ON p.id = a.patient_id
-       WHERE a.id = ?`,
-      [admId]
-    );
-    if (!adm) return { ok: false as const, error: 'Admission not found', httpStatus: 404 };
-    if (adm.status === 'discharged') {
-      return { ok: false as const, error: 'Cannot accrue bed charges on a discharged admission.', httpStatus: 409 };
-    }
-
-    const daysStayed = Math.max(1, Math.ceil((Date.now() - new Date(adm.admitted_at).getTime()) / 86400000));
-    const defaultUnbilled = Math.max(1, daysStayed - Number(adm.bed_days_billed || 0));
-    const daysToBill = requestedDays && requestedDays > 0 ? requestedDays : defaultUnbilled;
-
-    const total = adm.patient_type === 'exempt' ? 0 : Number((daysToBill * Number(adm.daily_tariff)).toFixed(2));
-    const invNum = await nextSequence('INV');
-    const baseStatus =
-      adm.patient_type === 'insurance' || adm.patient_type === 'credit'
-        ? 'credit_billed'
-        : adm.patient_type === 'exempt'
-          ? 'paid'
-          : 'unpaid';
-
-    const invRes = await execute(
-      `INSERT INTO invoices (invoice_number, patient_id, visit_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-      [
-        invNum,
-        adm.patient_id,
-        adm.visit_id,
-        adm.patient_type,
-        adm.payer_name,
-        total,
-        total,
-        baseStatus === 'paid' ? total : 0,
-        baseStatus,
-        `Inpatient bed tariff (${adm.admission_number})`,
-        req.user!.id,
-      ]
-    );
-    await execute(
-      "INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, 'IPD-BED', ?, 'bed', ?, ?, ?)",
-      [invRes.insertId, `${adm.ward_name} Bed Stay (${daysToBill} day${daysToBill > 1 ? 's' : ''})`, daysToBill, adm.daily_tariff, total]
-    );
-
-    let depositApplied = 0;
-    if (baseStatus === 'unpaid' && total > 0) {
-      const activeDeps = await query<{ id: number; remaining_amount: number }>(
-        "SELECT id, remaining_amount FROM patient_deposits WHERE patient_id = ? AND status = 'active' AND remaining_amount > 0 ORDER BY id ASC",
-        [adm.patient_id]
-      );
-      let remDue = total;
-      for (const dep of activeDeps) {
-        if (remDue <= 0) break;
-        const take = Math.min(remDue, Number(dep.remaining_amount));
-        const depLeft = Number((Number(dep.remaining_amount) - take).toFixed(2));
-        await execute("UPDATE patient_deposits SET remaining_amount = ?, status = CASE WHEN ? <= 0 THEN 'applied' ELSE 'active' END WHERE id = ?", [
-          depLeft,
-          depLeft,
-          dep.id,
-        ]);
-        depositApplied += take;
-        remDue = Number((remDue - take).toFixed(2));
-      }
-      if (depositApplied > 0) {
-        const finalStatus = depositApplied >= total - 0.01 ? 'paid' : 'partial';
-        await execute('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?', [
-          Number(depositApplied.toFixed(2)),
-          finalStatus,
-          invRes.insertId,
-        ]);
-      }
-    }
-
-    if (total > 0) {
-      await postInvoiceAccrualJE({
-        invoiceId: invRes.insertId,
-        invoiceNumber: invNum,
-        payerType: adm.patient_type,
-        totalAmount: total,
-        postedBy: req.user!.id,
-        sourceType: 'ipd_bed',
-        description: `Inpatient bed charge ${adm.admission_number} (${daysToBill}d)`,
-      });
-      if (depositApplied > 0) {
-        const receivableAcct = adm.patient_type === 'insurance' || adm.patient_type === 'credit' ? '1100' : '1150';
-        await postJournalEntry({
-          sourceType: 'deposit_apply',
-          sourceId: invRes.insertId,
-          description: `Deposit auto-applied to ${invNum}`,
-          postedBy: req.user!.id,
-          lines: [
-            { accountCode: '2010', debit: depositApplied, memo: invNum },
-            { accountCode: receivableAcct, credit: depositApplied, memo: 'Receivable offset' },
-          ],
-        });
-      }
-    }
-
-    await execute('UPDATE admissions SET bed_days_billed = bed_days_billed + ?, last_bed_billed_at = ? WHERE id = ?', [
-      daysToBill,
-      nowSql(),
-      admId,
-    ]);
-
-    await writeAuditLog({
-      user: req.user,
-      action: 'ipd.bed.bill',
-      entityType: 'admission',
-      entityId: admId,
-      patientId: adm.patient_id,
-      after: { invoiceNumber: invNum, daysToBill, total, depositApplied },
-      req,
-    });
-
-    return { ok: true as const, invoiceNumber: invNum, daysToBill, total, depositApplied };
-  });
-
+  const result = await withTransaction(() => accrueBedCharges(admId, requestedDays, req));
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
   res.status(201).json(result);
 });
@@ -10412,8 +10695,9 @@ router.post('/ipd/admissions/:id/vitals', requireAuth, requirePermission('vitals
 
 router.post('/ipd/admissions/:id/assign-bed', requireAuth, requirePermission('ipd.bed.assign'), async (req: AuthRequest, res: Response) => {
   const admId = Number(req.params.id);
-  const { bed_id, transfer_ward } = req.body || {};
+  const { bed_id, transfer_ward, deposit_waiver_reason } = req.body || {};
   if (!bed_id) return res.status(400).json({ error: 'bed_id is required' });
+  const waiverReason = String(deposit_waiver_reason || '').trim();
 
   const result = await withTransaction(async () => {
     const adm = await queryOne<{ id: number; patient_id: number; ward_id: number; bed_id: number | null; status: string }>(
@@ -10432,6 +10716,44 @@ router.post('/ipd/admissions/:id/assign-bed', requireAuth, requirePermission('ip
       return { ok: false as const, error: `Bed ${bed.bed_number} is currently ${bed.status}.`, httpStatus: 409 };
     }
 
+    // Self-pay patients pay the admission deposit before taking a bed. A ward nurse can
+    // still bed an emergency case by recording why; that is audited and flagged to managers.
+    let depositWaived = false;
+    if (adm.status === 'ordered') {
+      const payer = await queryOne<{ patient_type: string; deposit_required: number; admission_number: string }>(
+        'SELECT p.patient_type, a.deposit_required, a.admission_number FROM admissions a INNER JOIN patients p ON p.id = a.patient_id WHERE a.id = ?',
+        [admId]
+      );
+      if (payer?.patient_type === 'self-pay') {
+        const required = Number(payer.deposit_required || 0);
+        const covered = await admissionDepositCover(admId, adm.patient_id);
+        const short = required <= 0 || covered < required - 0.01;
+        if (short) {
+          if (waiverReason.length < 5) {
+            return {
+              ok: false as const,
+              error:
+                required <= 0
+                  ? 'Set the cost estimate and collect the admission deposit at the cashier before assigning a bed, or give an emergency reason.'
+                  : `Admission deposit not paid: ${covered.toFixed(2)} of ${required.toFixed(2)} collected. Collect it at the cashier, or give an emergency reason.`,
+              httpStatus: 402,
+              depositRequired: true,
+            };
+          }
+          depositWaived = true;
+          await execute('UPDATE admissions SET deposit_waiver_reason = ? WHERE id = ?', [waiverReason.slice(0, 250), admId]);
+          await createNotification({
+            targetRole: 'MGR',
+            title: 'Bed Assigned Without Deposit',
+            message: `${payer.admission_number}: ${waiverReason.slice(0, 160)}`,
+            severity: 'warning',
+            entityType: 'admission',
+            entityId: admId,
+          });
+        }
+      }
+    }
+
     if (adm.bed_id) {
       await execute("UPDATE beds SET status = 'cleaning' WHERE id = ?", [adm.bed_id]);
     }
@@ -10444,13 +10766,18 @@ router.post('/ipd/admissions/:id/assign-bed', requireAuth, requirePermission('ip
       entityType: 'admission',
       entityId: admId,
       patientId: adm.patient_id,
-      after: { bed_number: bed.bed_number, ward_id: bed.ward_id },
+      after: { bed_number: bed.bed_number, ward_id: bed.ward_id, depositWaived },
+      reason: depositWaived ? waiverReason : null,
       req,
     });
-    return { ok: true as const };
+    return { ok: true as const, depositWaived };
   });
 
-  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  if (!result.ok) {
+    return res
+      .status(result.httpStatus)
+      .json({ error: result.error, depositRequired: 'depositRequired' in result ? result.depositRequired : undefined });
+  }
   res.json(result);
 });
 
@@ -10479,10 +10806,22 @@ router.post('/ipd/mar/:id/administer', requireAuth, requirePermission('ipd.mar.g
     return res.status(409).json({ error: `MAR entry is already marked '${row.status}'.` });
   }
 
-  await execute(
-    'UPDATE medication_administrations SET status = ?, reason_not_given = ?, administered_by_name = ?, administered_at = ? WHERE id = ?',
-    [status, reason_not_given || null, req.user!.fullName, nowSql(), marId]
-  );
+  const chargeItemId = req.body?.charge_item_id ? Number(req.body.charge_item_id) : null;
+  const chargeQty = req.body?.charge_quantity ? Number(req.body.charge_quantity) : 1;
+  const marResult = await withTransaction(async () => {
+    await execute(
+      'UPDATE medication_administrations SET status = ?, reason_not_given = ?, administered_by_name = ?, administered_at = ? WHERE id = ?',
+      [status, reason_not_given || null, req.user!.fullName, nowSql(), marId]
+    );
+    if (status === 'given' && chargeItemId) {
+      const admRow = await queryOne<{ admission_id: number }>('SELECT admission_id FROM medication_administrations WHERE id = ?', [marId]);
+      const charge = await postWardCharge(admRow!.admission_id, [{ item_id: chargeItemId, quantity: chargeQty }], `MAR #${marId} ${row.medicine_name}`, req, marId);
+      if (!charge.ok) return charge;
+      return { ok: true as const, charge };
+    }
+    return { ok: true as const, charge: null };
+  });
+  if (!marResult.ok) return res.status(marResult.httpStatus).json({ error: marResult.error });
 
   await writeAuditLog({
     user: req.user,
@@ -10490,10 +10829,10 @@ router.post('/ipd/mar/:id/administer', requireAuth, requirePermission('ipd.mar.g
     entityType: 'medication_administration',
     entityId: marId,
     patientId: row.patient_id,
-    after: { medicine_name: row.medicine_name, status, reason_not_given },
+    after: { medicine_name: row.medicine_name, status, reason_not_given, charge: marResult.charge?.invoiceNumber || null },
     req,
   });
-  res.json({ ok: true });
+  res.json({ ok: true, charge: marResult.charge });
 });
 
 router.post('/ipd/admissions/:id/discharge-order', requireAuth, requirePermission('ipd.discharge.create'), async (req: AuthRequest, res: Response) => {
@@ -10625,8 +10964,9 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
       admitted_at: string;
       status: string;
       patient_type: string;
+      bill_status: string;
     }>(
-      `SELECT a.id, a.patient_id, a.bed_id, a.bed_days_billed, a.admitted_at, a.status, p.patient_type
+      `SELECT a.id, a.patient_id, a.bed_id, a.bed_days_billed, a.admitted_at, a.status, p.patient_type, a.bill_status
        FROM admissions a
        INNER JOIN patients p ON p.id = a.patient_id
        WHERE a.id = ?`,
@@ -10647,8 +10987,40 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
       }
     }
 
+    const overrideApproval = await queryOne<{ id: number }>(
+      "SELECT id FROM approval_requests WHERE request_type = 'discharge_override' AND entity_type = 'admission' AND entity_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 1",
+      [admId]
+    );
+    const overrideAllowed =
+      Boolean(overrideApproval) || (hasPermission(req.user!, 'ipd.discharge.override') && String(force_clearance_reason || '').trim().length >= 5);
+    const billFinalized = adm.bill_status === 'finalized';
+    if (!billFinalized && !overrideAllowed) {
+      return {
+        ok: false as const,
+        error:
+          (adm.bill_status || 'open') === 'open'
+            ? 'The ward has not sent the discharge bill list yet. The ward submits it, Finance finalizes it, then the cashier settles it.'
+            : 'Finance has not finalized the discharge bill yet.',
+        httpStatus: 409,
+      };
+    }
+    if (billFinalized && !overrideAllowed) {
+      const unused = await queryOne<{ total: number }>(
+        "SELECT COALESCE(SUM(remaining_amount), 0) AS total FROM patient_deposits WHERE patient_id = ? AND status = 'active'",
+        [adm.patient_id]
+      );
+      if (Number(unused?.total || 0) > 0.01) {
+        return {
+          ok: false as const,
+          error: `Refund the unused deposit of ${Number(unused!.total).toFixed(2)} to the patient before discharge.`,
+          httpStatus: 409,
+        };
+      }
+    }
+
+    // A finalized bill is frozen at the time the ward sent it, so no more bed days accrue.
     const daysStayed = Math.max(1, Math.ceil((Date.now() - new Date(adm.admitted_at).getTime()) / 86400000));
-    const unbilledDays = Math.max(0, daysStayed - Number(adm.bed_days_billed || 0));
+    const unbilledDays = billFinalized ? 0 : Math.max(0, daysStayed - Number(adm.bed_days_billed || 0));
     const unpaid = await queryOne<{ bal: number }>(
       "SELECT COALESCE(SUM(total_amount - paid_amount), 0) AS bal FROM invoices WHERE patient_id = ? AND status IN ('unpaid','partial')",
       [adm.patient_id]
@@ -10678,7 +11050,7 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
       }
     }
 
-    await execute("UPDATE admissions SET discharge_cleared = 1, status = 'discharged', discharged_at = ? WHERE id = ?", [
+    await execute("UPDATE admissions SET discharge_cleared = 1, status = 'discharged', discharged_at = ?, bill_status = 'closed' WHERE id = ?", [
       nowSql(),
       admId,
     ]);
@@ -10699,6 +11071,534 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
     return { ok: true as const };
   });
 
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  res.json(result);
+});
+
+// ---------------------------------------------------------------------------
+// Inpatient deposit billing
+//   1. Estimate + deposit at admission (bed assignment waits for the deposit on self-pay).
+//   2. Ward charges (bed days, ward-stock supplies and medicines) draw on the deposit.
+//   3. At discharge the ward submits the bill list, the accountant reconciles it against
+//      the deposit and finalizes it, and the cashier collects the shortfall or refunds the excess.
+// ---------------------------------------------------------------------------
+const WARD_STOCK_LOCATION = 'ward';
+
+async function admissionDepositCover(admissionId: number, patientId: number): Promise<number> {
+  const linked = await queryOne<{ total: number }>(
+    'SELECT COALESCE(SUM(amount), 0) AS total FROM patient_deposits WHERE admission_id = ?',
+    [admissionId]
+  );
+  const unlinked = await queryOne<{ total: number }>(
+    "SELECT COALESCE(SUM(remaining_amount), 0) AS total FROM patient_deposits WHERE patient_id = ? AND admission_id IS NULL AND status = 'active'",
+    [patientId]
+  );
+  return Number((Number(linked?.total || 0) + Number(unlinked?.total || 0)).toFixed(2));
+}
+
+async function buildAdmissionBill(admissionId: number) {
+  const adm = await queryOne<Record<string, unknown>>(
+    `SELECT a.*, p.mrn, p.first_name, p.last_name, p.patient_type, p.payer_name,
+            w.name AS ward_name, w.daily_tariff, b.bed_number, b.room_number,
+            us.full_name AS bill_submitted_by_name, uf.full_name AS bill_finalized_by_name, ur.full_name AS bill_refunded_by_name
+     FROM admissions a
+     INNER JOIN patients p ON p.id = a.patient_id
+     INNER JOIN wards w ON w.id = a.ward_id
+     LEFT JOIN beds b ON b.id = a.bed_id
+     LEFT JOIN users us ON us.id = a.bill_submitted_by
+     LEFT JOIN users uf ON uf.id = a.bill_finalized_by
+     LEFT JOIN users ur ON ur.id = a.bill_refunded_by
+     WHERE a.id = ?`,
+    [admissionId]
+  );
+  if (!adm) return null;
+  const patientId = Number(adm.patient_id);
+  // The bill list is every invoice raised during the stay, plus any older bill still open.
+  const invoices = await query<Record<string, unknown>>(
+    `SELECT i.*, CASE WHEN i.admission_id = ? OR (i.admission_id IS NULL AND i.created_at >= ?) THEN 0 ELSE 1 END AS before_admission
+     FROM invoices i
+     WHERE i.patient_id = ? AND i.status <> 'voided'
+       AND (i.admission_id = ? OR (i.admission_id IS NULL AND i.created_at >= ?) OR i.status IN ('unpaid','partial'))
+     ORDER BY i.id ASC`,
+    [admissionId, adm.admitted_at, patientId, admissionId, adm.admitted_at]
+  );
+  if (invoices.length > 0) {
+    const ids = invoices.map((i) => i.id);
+    const items = await query<Record<string, unknown>>(
+      `SELECT * FROM invoice_items WHERE invoice_id IN (${ids.map(() => '?').join(',')}) ORDER BY id ASC`,
+      ids
+    );
+    const byInv = new Map<number, Record<string, unknown>[]>();
+    for (const it of items) {
+      const k = Number(it.invoice_id);
+      if (!byInv.has(k)) byInv.set(k, []);
+      byInv.get(k)!.push(it);
+    }
+    for (const inv of invoices) inv.items = byInv.get(Number(inv.id)) || [];
+  }
+  const deposits = await query<Record<string, unknown>>(
+    `SELECT pd.*, u.full_name AS collected_by_name
+     FROM patient_deposits pd LEFT JOIN users u ON u.id = pd.collected_by
+     WHERE pd.admission_id = ? OR (pd.patient_id = ? AND pd.status = 'active')
+     ORDER BY pd.id ASC`,
+    [admissionId, patientId]
+  );
+
+  const round = (n: number) => Number(n.toFixed(2));
+  let billed = 0;
+  let paid = 0;
+  let selfPayOutstanding = 0;
+  let payerBilled = 0;
+  for (const inv of invoices) {
+    const total = Number(inv.total_amount || 0);
+    const paidAmt = Number(inv.paid_amount || 0);
+    billed += total;
+    paid += Math.min(paidAmt, total);
+    if (inv.status === 'credit_billed') payerBilled += total;
+    if ((inv.status === 'unpaid' || inv.status === 'partial') && inv.payer_type === 'self-pay') {
+      selfPayOutstanding += Math.max(0, total - paidAmt);
+    }
+  }
+  const depositCollected = deposits.filter((d) => Number(d.admission_id) === admissionId).reduce((s, d) => s + Number(d.amount || 0), 0);
+  const depositAvailable = deposits.filter((d) => d.status === 'active').reduce((s, d) => s + Number(d.remaining_amount || 0), 0);
+
+  const billFrozen = String(adm.bill_status || 'open') !== 'open';
+  const endRef = billFrozen && adm.bill_submitted_at ? String(adm.bill_submitted_at) : adm.discharged_at ? String(adm.discharged_at) : null;
+  const endMs = endRef ? new Date(endRef).getTime() : Date.now();
+  const daysStayed = Math.max(1, Math.ceil((endMs - new Date(String(adm.admitted_at)).getTime()) / 86400000));
+  const unbilledDays = billFrozen ? 0 : Math.max(0, daysStayed - Number(adm.bed_days_billed || 0));
+  const unbilledBedEstimate = adm.patient_type === 'exempt' ? 0 : round(unbilledDays * Number(adm.daily_tariff || 0));
+
+  const net = round(selfPayOutstanding + unbilledBedEstimate - depositAvailable);
+  return {
+    admission: adm,
+    invoices,
+    deposits,
+    totals: {
+      estimated_total: round(Number(adm.estimated_total || 0)),
+      deposit_required: round(Number(adm.deposit_required || 0)),
+      deposit_collected: round(depositCollected),
+      deposit_available: round(depositAvailable),
+      billed: round(billed),
+      paid: round(paid),
+      payer_billed: round(payerBilled),
+      self_pay_outstanding: round(selfPayOutstanding),
+      days_stayed: daysStayed,
+      unbilled_days: unbilledDays,
+      unbilled_bed_estimate: unbilledBedEstimate,
+      balance_due: net > 0 ? net : 0,
+      refund_due: net < 0 ? -net : 0,
+      over_estimate: Number(adm.estimated_total || 0) > 0 && billed + unbilledBedEstimate > Number(adm.estimated_total || 0),
+    },
+  };
+}
+
+router.get('/ipd/admissions/:id/bill', requireAuth, requirePermission('ipd.admission.read', 'billing.invoice.read'), async (req: AuthRequest, res: Response) => {
+  const bill = await buildAdmissionBill(Number(req.params.id));
+  if (!bill) return res.status(404).json({ error: 'Admission not found.' });
+  res.json(bill);
+});
+
+router.patch(
+  '/ipd/admissions/:id/estimate',
+  requireAuth,
+  requirePermission('ipd.admission.create', 'ipd.bed.assign', 'billing.deposit.create'),
+  async (req: AuthRequest, res: Response) => {
+    const admId = Number(req.params.id);
+    const estimate = Number(req.body?.estimated_total);
+    const required = req.body?.deposit_required === undefined || req.body?.deposit_required === '' ? NaN : Number(req.body.deposit_required);
+    const note = String(req.body?.note || '').trim();
+    if (!Number.isFinite(estimate) || estimate <= 0) return res.status(400).json({ error: 'A positive estimated total is required.' });
+    const deposit = Number.isFinite(required) ? required : Number((estimate * 0.5).toFixed(2));
+    if (deposit < 0 || deposit > estimate) return res.status(400).json({ error: 'The deposit must be between 0 and the estimated total.' });
+    const adm = await queryOne<{ id: number; patient_id: number; status: string; bill_status: string; estimated_total: number }>(
+      'SELECT id, patient_id, status, bill_status, estimated_total FROM admissions WHERE id = ?',
+      [admId]
+    );
+    if (!adm) return res.status(404).json({ error: 'Admission not found.' });
+    if (adm.status === 'discharged' || (adm.bill_status || 'open') !== 'open') {
+      return res.status(409).json({ error: 'The estimate cannot change after the discharge bill is submitted.' });
+    }
+    await execute('UPDATE admissions SET estimated_total = ?, deposit_required = ?, estimate_note = ?, estimate_set_by = ? WHERE id = ?', [
+      Number(estimate.toFixed(2)),
+      Number(deposit.toFixed(2)),
+      note || null,
+      req.user!.id,
+      admId,
+    ]);
+    await createNotification({
+      targetRole: 'CSH',
+      title: 'Inpatient Deposit Due',
+      message: `Admission #${admId}: estimate ${estimate.toFixed(2)}, deposit due ${deposit.toFixed(2)}.`,
+      severity: 'info',
+      entityType: 'admission',
+      entityId: admId,
+    });
+    await writeAuditLog({
+      user: req.user,
+      action: 'ipd.estimate.set',
+      entityType: 'admission',
+      entityId: admId,
+      patientId: adm.patient_id,
+      before: { estimated_total: adm.estimated_total },
+      after: { estimated_total: estimate, deposit_required: deposit, note },
+      req,
+    });
+    res.json({ ok: true, estimated_total: Number(estimate.toFixed(2)), deposit_required: Number(deposit.toFixed(2)) });
+  }
+);
+
+router.get('/ipd/ward-stock', requireAuth, requirePermission('ipd.charge.post', 'ipd.mar.give', 'store.count.submit'), async (_req, res) => {
+  const today = await getClinicToday();
+  const items = await query(
+    `SELECT si.id AS item_id, si.code AS item_code, si.name AS item_name, si.unit, si.category,
+            SUM(sb.qty_on_hand) AS qty_available,
+            MAX(CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(si.selling_price, 0) END) AS unit_price
+     FROM stock_batches sb
+     INNER JOIN store_items si ON si.id = sb.item_id
+     WHERE sb.location = ? AND sb.status = 'active' AND sb.qty_on_hand > 0 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+     GROUP BY si.id, si.code, si.name, si.unit, si.category
+     ORDER BY si.name ASC`,
+    [WARD_STOCK_LOCATION, today]
+  );
+  res.json({ items });
+});
+
+type WardChargeResult =
+  | { ok: true; invoiceNumber: string; total: number; depositApplied: number; lines: Array<{ item: string; quantity: number; lineTotal: number }> }
+  | { ok: false; error: string; httpStatus: number };
+
+// Runs inside the caller's transaction. Takes items from ward stock (FEFO) and bills them to the admission.
+async function postWardCharge(
+  admId: number,
+  rawItems: Array<{ item_id: unknown; quantity: unknown }>,
+  note: string | null,
+  req: AuthRequest,
+  marId: number | null = null
+): Promise<WardChargeResult> {
+  const adm = await queryOne<{ id: number; admission_number: string; patient_id: number; visit_id: number | null; status: string; bill_status: string; patient_type: string; payer_name: string | null }>(
+    `SELECT a.id, a.admission_number, a.patient_id, a.visit_id, a.status, a.bill_status, p.patient_type, p.payer_name
+     FROM admissions a INNER JOIN patients p ON p.id = a.patient_id WHERE a.id = ?`,
+    [admId]
+  );
+  if (!adm) return { ok: false, error: 'Admission not found.', httpStatus: 404 };
+  if (!['admitted', 'discharge_ordered'].includes(adm.status)) {
+    return { ok: false, error: `Ward charges need an admitted patient (current: ${adm.status}).`, httpStatus: 409 };
+  }
+  if ((adm.bill_status || 'open') !== 'open') {
+    return { ok: false, error: 'The discharge bill has already been submitted; ask Finance to send it back to add charges.', httpStatus: 409 };
+  }
+  const items: Array<{ itemId: number; qty: number }> = [];
+  for (const r of rawItems) {
+    const itemId = Number(r?.item_id);
+    const qty = Number(r?.quantity);
+    if (!Number.isInteger(itemId) || !Number.isInteger(qty) || qty <= 0) {
+      return { ok: false, error: 'Each charge line needs an item and a whole, positive quantity.', httpStatus: 400 };
+    }
+    items.push({ itemId, qty });
+  }
+  if (items.length === 0) return { ok: false, error: 'At least one item is required.', httpStatus: 400 };
+
+  const today = await getClinicToday();
+  const isExempt = adm.patient_type === 'exempt';
+  const baseStatus = adm.patient_type === 'insurance' || adm.patient_type === 'credit' ? 'credit_billed' : isExempt ? 'paid' : 'unpaid';
+  const invNum = await nextSequence('INV');
+  const invRes = await execute(
+    `INSERT INTO invoices (invoice_number, patient_id, visit_id, admission_id, payer_type, payer_name, subtotal, discount_amount, total_amount, paid_amount, status, notes, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`,
+    [invNum, adm.patient_id, adm.visit_id, adm.id, adm.patient_type, adm.payer_name, baseStatus, `Ward charges (${adm.admission_number})${note ? `: ${note.slice(0, 120)}` : ''}`, req.user!.id]
+  );
+  const invoiceId = invRes.insertId;
+  let invoiceTotal = 0;
+  let costTotal = 0;
+  const lines: Array<{ item: string; quantity: number; lineTotal: number }> = [];
+
+  for (const it of items) {
+    const item = await queryOne<{ id: number; code: string; name: string; category: string | null; medicine_id: number | null; selling_price: number | null }>(
+      'SELECT id, code, name, category, medicine_id, selling_price FROM store_items WHERE id = ?',
+      [it.itemId]
+    );
+    if (!item) return { ok: false, error: `Store item #${it.itemId} not found.`, httpStatus: 404 };
+    const batches = await query<{ id: number; batch_number: string; qty_on_hand: number; unit_cost: number; unit_selling_price: number | null }>(
+      `SELECT id, batch_number, qty_on_hand, unit_cost, unit_selling_price FROM stock_batches
+       WHERE item_id = ? AND location = ? AND status = 'active' AND qty_on_hand > 0 AND (expiry_date IS NULL OR expiry_date >= ?)
+       ORDER BY COALESCE(expiry_date, '9999-12-31') ASC, id ASC`,
+      [item.id, WARD_STOCK_LOCATION, today]
+    );
+    const avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
+    if (avail < it.qty) {
+      return { ok: false, error: `Not enough ${item.name} in ward stock (available ${avail}, needed ${it.qty}). Requisition more from Main Store.`, httpStatus: 409 };
+    }
+    let need = it.qty;
+    let lineTotal = 0;
+    for (const b of batches) {
+      if (need <= 0) break;
+      const take = Math.min(need, Number(b.qty_on_hand));
+      const upd = await execute(
+        "UPDATE stock_batches SET qty_on_hand = qty_on_hand - ?, status = CASE WHEN qty_on_hand - ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ? AND qty_on_hand >= ?",
+        [take, take, b.id, take]
+      );
+      if (upd.affectedRows === 0) return { ok: false, error: `Ward stock changed for ${item.name}; try again.`, httpStatus: 409 };
+      const unitCost = Number(b.unit_cost || 0);
+      const unitPrice = Number(b.unit_selling_price || 0) > 0 ? Number(b.unit_selling_price) : Number(item.selling_price || 0);
+      if (unitPrice <= 0) {
+        return { ok: false, error: `${item.name} has no selling price. Ask the store to set one before charging it.`, httpStatus: 409 };
+      }
+      const cost = Number((take * unitCost).toFixed(2));
+      costTotal = Number((costTotal + cost).toFixed(2));
+      lineTotal = Number((lineTotal + take * unitPrice).toFixed(2));
+      await execute(
+        `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, created_by)
+         VALUES (?, ?, ?, 'ipd_charge', ?, ?, ?, 'invoice', ?, ?)`,
+        [item.id, b.id, WARD_STOCK_LOCATION, -take, unitCost, cost, invoiceId, req.user!.id]
+      );
+      need -= take;
+    }
+    const billedLine = isExempt ? 0 : lineTotal;
+    const category = item.medicine_id || (item.category || '').toLowerCase() === 'medicine' ? 'pharmacy' : 'nursing';
+    await execute(
+      'INSERT INTO invoice_items (invoice_id, service_code, description, category, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [invoiceId, item.code, `${item.name}${marId ? ' (MAR dose)' : ''}`, category, it.qty, Number((billedLine / it.qty).toFixed(2)), billedLine]
+    );
+    invoiceTotal = Number((invoiceTotal + billedLine).toFixed(2));
+    lines.push({ item: item.name, quantity: it.qty, lineTotal: billedLine });
+  }
+
+  await execute('UPDATE invoices SET subtotal = ?, total_amount = ?, paid_amount = ? WHERE id = ?', [
+    invoiceTotal,
+    invoiceTotal,
+    baseStatus === 'paid' ? invoiceTotal : 0,
+    invoiceId,
+  ]);
+  if (costTotal > 0) {
+    await postJournalEntry({
+      sourceType: 'ipd_charge_cogs',
+      sourceId: invoiceId,
+      description: `Ward stock used for ${adm.admission_number} (${invNum})`,
+      postedBy: req.user!.id,
+      lines: [
+        { accountCode: '5010', debit: costTotal, memo: invNum },
+        { accountCode: '1200', credit: costTotal, memo: 'Ward stock issued to patient' },
+      ],
+    });
+  }
+  if (invoiceTotal > 0) {
+    await postInvoiceAccrualJE({
+      invoiceId,
+      invoiceNumber: invNum,
+      payerType: adm.patient_type,
+      totalAmount: invoiceTotal,
+      postedBy: req.user!.id,
+      sourceType: 'ipd_charge',
+      description: `Ward charges ${adm.admission_number}`,
+    });
+  }
+  const depositApplied = baseStatus === 'unpaid' ? await applyDepositsToInvoice(invoiceId, req.user!.id) : 0;
+  await writeAuditLog({
+    user: req.user,
+    action: 'ipd.charge.post',
+    entityType: 'admission',
+    entityId: adm.id,
+    patientId: adm.patient_id,
+    after: { invoiceNumber: invNum, total: invoiceTotal, depositApplied, lines, marId },
+    req,
+  });
+  return { ok: true, invoiceNumber: invNum, total: invoiceTotal, depositApplied, lines };
+}
+
+router.post('/ipd/admissions/:id/charges', requireAuth, requirePermission('ipd.charge.post', 'ipd.mar.give'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  const note = req.body?.note ? String(req.body.note).trim() : null;
+  const result = await withTransaction(() => postWardCharge(admId, items, note, req));
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { wardCharge: result.invoiceNumber });
+  res.status(201).json(result);
+});
+
+router.post(
+  '/ipd/admissions/:id/bill/submit',
+  requireAuth,
+  requirePermission('ipd.charge.post', 'ipd.bed.assign'),
+  async (req: AuthRequest, res: Response) => {
+    const admId = Number(req.params.id);
+    const result = await withTransaction(async () => {
+      const adm = await queryOne<{ id: number; admission_number: string; patient_id: number; status: string; bill_status: string }>(
+        'SELECT id, admission_number, patient_id, status, bill_status FROM admissions WHERE id = ?',
+        [admId]
+      );
+      if (!adm) return { ok: false as const, error: 'Admission not found.', httpStatus: 404 };
+      if (adm.status !== 'discharge_ordered') {
+        return { ok: false as const, error: 'The ward sends the bill list after the doctor signs the discharge order.', httpStatus: 409 };
+      }
+      if ((adm.bill_status || 'open') !== 'open') {
+        return { ok: false as const, error: `The bill list was already sent (status: ${adm.bill_status}).`, httpStatus: 409 };
+      }
+      const bed = await accrueBedCharges(admId, null, req, { onlyUnbilled: true });
+      if (!bed.ok) return bed;
+      await execute("UPDATE admissions SET bill_status = 'submitted', bill_submitted_by = ?, bill_submitted_at = ? WHERE id = ?", [
+        req.user!.id,
+        nowSql(),
+        admId,
+      ]);
+      const bill = await buildAdmissionBill(admId);
+      await createNotification({
+        targetRole: 'ACC',
+        title: 'Inpatient Bill Ready for Reconciliation',
+        message: `${adm.admission_number}: billed ${bill!.totals.billed.toFixed(2)}, deposit available ${bill!.totals.deposit_available.toFixed(2)}.`,
+        severity: 'warning',
+        entityType: 'admission',
+        entityId: admId,
+      });
+      await writeAuditLog({
+        user: req.user,
+        action: 'ipd.bill.submit',
+        entityType: 'admission',
+        entityId: admId,
+        patientId: adm.patient_id,
+        after: { finalBedInvoice: bed.invoiceNumber, totals: bill!.totals },
+        req,
+      });
+      return { ok: true as const, finalBedInvoice: bed.invoiceNumber, totals: bill!.totals };
+    });
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    res.json(result);
+  }
+);
+
+router.post('/ipd/admissions/:id/bill/return', requireAuth, requirePermission('ipd.bill.finalize'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const reason = String(req.body?.reason || '').trim();
+  if (reason.length < 5) return res.status(400).json({ error: 'Tell the ward what is missing (min 5 characters).' });
+  const adm = await queryOne<{ id: number; admission_number: string; patient_id: number; bill_status: string }>(
+    'SELECT id, admission_number, patient_id, bill_status FROM admissions WHERE id = ?',
+    [admId]
+  );
+  if (!adm) return res.status(404).json({ error: 'Admission not found.' });
+  if (adm.bill_status !== 'submitted') return res.status(409).json({ error: 'Only a submitted bill can be sent back to the ward.' });
+  await execute("UPDATE admissions SET bill_status = 'open', bill_submitted_by = NULL, bill_submitted_at = NULL WHERE id = ?", [admId]);
+  await createNotification({
+    targetRole: 'WRD',
+    title: 'Inpatient Bill Sent Back',
+    message: `${adm.admission_number}: ${reason}`,
+    severity: 'warning',
+    entityType: 'admission',
+    entityId: admId,
+  });
+  await writeAuditLog({ user: req.user, action: 'ipd.bill.return', entityType: 'admission', entityId: admId, patientId: adm.patient_id, reason, req });
+  res.json({ ok: true });
+});
+
+router.post('/ipd/admissions/:id/bill/finalize', requireAuth, requirePermission('ipd.bill.finalize'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const result = await withTransaction(async () => {
+    const adm = await queryOne<{ id: number; admission_number: string; patient_id: number; bill_status: string; bill_submitted_by: number | null }>(
+      'SELECT id, admission_number, patient_id, bill_status, bill_submitted_by FROM admissions WHERE id = ?',
+      [admId]
+    );
+    if (!adm) return { ok: false as const, error: 'Admission not found.', httpStatus: 404 };
+    if (adm.bill_status !== 'submitted') {
+      return { ok: false as const, error: 'The ward has not sent the bill list yet, or it is already finalized.', httpStatus: 409 };
+    }
+    if (Number(adm.bill_submitted_by) === req.user!.id) {
+      return { ok: false as const, error: 'Segregation of duties: the person who sent the bill list cannot finalize it.', httpStatus: 403 };
+    }
+    // Use the deposit against every open self-pay bill for this patient, oldest first.
+    const open = await query<{ id: number }>(
+      "SELECT id FROM invoices WHERE patient_id = ? AND payer_type = 'self-pay' AND status IN ('unpaid','partial') ORDER BY id ASC",
+      [adm.patient_id]
+    );
+    let depositApplied = 0;
+    for (const inv of open) depositApplied = Number((depositApplied + (await applyDepositsToInvoice(inv.id, req.user!.id))).toFixed(2));
+    const bill = await buildAdmissionBill(admId);
+    const t = bill!.totals;
+    await execute(
+      "UPDATE admissions SET bill_status = 'finalized', bill_finalized_by = ?, bill_finalized_at = ?, bill_total = ?, bill_balance_due = ?, bill_refund_due = ? WHERE id = ?",
+      [req.user!.id, nowSql(), t.billed, t.balance_due, t.refund_due, admId]
+    );
+    await createNotification({
+      targetRole: 'CSH',
+      title: t.balance_due > 0 ? 'Collect Inpatient Balance' : t.refund_due > 0 ? 'Refund Inpatient Deposit' : 'Inpatient Bill Settled',
+      message:
+        t.balance_due > 0
+          ? `${adm.admission_number}: collect ${t.balance_due.toFixed(2)} before discharge.`
+          : t.refund_due > 0
+            ? `${adm.admission_number}: refund ${t.refund_due.toFixed(2)} unused deposit before discharge.`
+            : `${adm.admission_number}: deposit covers the bill exactly. Ready for clearance.`,
+      severity: 'warning',
+      entityType: 'admission',
+      entityId: admId,
+    });
+    await writeAuditLog({
+      user: req.user,
+      action: 'ipd.bill.finalize',
+      entityType: 'admission',
+      entityId: admId,
+      patientId: adm.patient_id,
+      after: { depositApplied, totals: t },
+      req,
+    });
+    return { ok: true as const, depositApplied, totals: t };
+  });
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  res.json(result);
+});
+
+router.post('/ipd/admissions/:id/bill/refund', requireAuth, requirePermission('billing.deposit.refund'), async (req: AuthRequest, res: Response) => {
+  const admId = Number(req.params.id);
+  const method = String(req.body?.refund_method || 'cash');
+  if (!['cash', 'bank_transfer', 'mobile_money'].includes(method)) return res.status(400).json({ error: 'Refund method must be cash, bank_transfer, or mobile_money.' });
+  const reference = req.body?.reference_number ? String(req.body.reference_number).trim() : null;
+  const result = await withTransaction(async () => {
+    const adm = await queryOne<{ id: number; admission_number: string; patient_id: number; bill_status: string }>(
+      'SELECT id, admission_number, patient_id, bill_status FROM admissions WHERE id = ?',
+      [admId]
+    );
+    if (!adm) return { ok: false as const, error: 'Admission not found.', httpStatus: 404 };
+    if (adm.bill_status !== 'finalized') {
+      return { ok: false as const, error: 'Finance must finalize the inpatient bill before any deposit is refunded.', httpStatus: 409 };
+    }
+    const bill = await buildAdmissionBill(admId);
+    if (bill!.totals.self_pay_outstanding > 0.01) {
+      return { ok: false as const, error: `Bills of ${bill!.totals.self_pay_outstanding.toFixed(2)} are still unpaid; settle them before refunding.`, httpStatus: 409 };
+    }
+    const deps = await query<{ id: number; deposit_number: string; remaining_amount: number }>(
+      "SELECT id, deposit_number, remaining_amount FROM patient_deposits WHERE patient_id = ? AND status = 'active' AND remaining_amount > 0",
+      [adm.patient_id]
+    );
+    const amount = Number(deps.reduce((s, d) => s + Number(d.remaining_amount), 0).toFixed(2));
+    if (amount <= 0) return { ok: false as const, error: 'There is no unused deposit to refund.', httpStatus: 409 };
+    const shift = await queryOne<{ id: number; expected_cash: number }>("SELECT id, expected_cash FROM cashier_shifts WHERE cashier_id = ? AND status = 'open'", [req.user!.id]);
+    if (!shift) return { ok: false as const, error: 'Open a cashier shift before refunding a deposit.', httpStatus: 409 };
+    if (method === 'cash' && Number(shift.expected_cash) < amount - 0.01) {
+      return { ok: false as const, error: `The drawer holds ${Number(shift.expected_cash).toFixed(2)}; refund by bank or mobile instead.`, httpStatus: 409 };
+    }
+    for (const d of deps) {
+      await execute("UPDATE patient_deposits SET remaining_amount = 0, status = 'refunded' WHERE id = ?", [d.id]);
+    }
+    if (method === 'cash') await execute('UPDATE cashier_shifts SET expected_cash = expected_cash - ? WHERE id = ?', [amount, shift.id]);
+    const je = await postJournalEntry({
+      sourceType: 'deposit_refund',
+      sourceId: admId,
+      description: `Unused deposit refunded at discharge ${adm.admission_number}`,
+      postedBy: req.user!.id,
+      lines: [
+        { accountCode: '2010', debit: amount, memo: deps.map((d) => d.deposit_number).join(', ').slice(0, 200) },
+        { accountCode: method === 'cash' ? '1010' : '1020', credit: amount, memo: reference || `${method} refund` },
+      ],
+    });
+    await execute('UPDATE admissions SET bill_refunded_amount = ?, bill_refunded_by = ?, bill_refunded_at = ? WHERE id = ?', [amount, req.user!.id, nowSql(), admId]);
+    await writeAuditLog({
+      user: req.user,
+      action: 'billing.deposit.refund',
+      entityType: 'admission',
+      entityId: admId,
+      patientId: adm.patient_id,
+      after: { amount, method, reference, deposits: deps.map((d) => d.deposit_number), journalEntryId: je.entryId },
+      req,
+    });
+    return { ok: true as const, amount, method };
+  });
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
   res.json(result);
 });
@@ -11165,18 +12065,26 @@ router.post('/billing/deposits', requireAuth, requirePermission('billing.deposit
       return { ok: false as const, error: 'You must open a Cashier Shift before collecting patient deposits.', httpStatus: 409 };
     }
 
+    let linkAdmissionId: number | null = admission_id ? Number(admission_id) : null;
+    if (linkAdmissionId) {
+      const a = await queryOne<{ id: number }>("SELECT id FROM admissions WHERE id = ? AND patient_id = ? AND status <> 'discharged'", [linkAdmissionId, Number(patient_id)]);
+      if (!a) return { ok: false as const, error: 'That admission is not open for this patient.', httpStatus: 400 };
+    } else {
+      const a = await queryOne<{ id: number }>("SELECT id FROM admissions WHERE patient_id = ? AND status <> 'discharged' ORDER BY id DESC LIMIT 1", [Number(patient_id)]);
+      linkAdmissionId = a?.id ?? null;
+    }
     const depositNumber = await nextSequence('DEP');
     const depRes = await execute(
       `INSERT INTO patient_deposits (deposit_number, patient_id, admission_id, shift_id, amount, remaining_amount, payment_method, reference_number, status, collected_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-      [depositNumber, Number(patient_id), admission_id ? Number(admission_id) : null, openShift.id, depAmt, depAmt, payment_method, reference_number || null, req.user!.id]
+      [depositNumber, Number(patient_id), linkAdmissionId, openShift.id, depAmt, depAmt, payment_method, reference_number || null, req.user!.id]
     );
 
     if (payment_method === 'cash') {
       await execute('UPDATE cashier_shifts SET expected_cash = expected_cash + ? WHERE id = ?', [depAmt, openShift.id]);
     }
-    if (admission_id) {
-      await execute('UPDATE admissions SET deposit_paid = deposit_paid + ? WHERE id = ?', [depAmt, Number(admission_id)]);
+    if (linkAdmissionId) {
+      await execute('UPDATE admissions SET deposit_paid = deposit_paid + ? WHERE id = ?', [depAmt, linkAdmissionId]);
     }
 
     await postJournalEntry({
@@ -11196,7 +12104,7 @@ router.post('/billing/deposits', requireAuth, requirePermission('billing.deposit
       entityType: 'patient_deposit',
       entityId: depRes.insertId,
       patientId: Number(patient_id),
-      after: { depositNumber, amount: depAmt, payment_method, admission_id },
+      after: { depositNumber, amount: depAmt, payment_method, admission_id: linkAdmissionId },
       req,
     });
 

@@ -15,6 +15,7 @@ const ADM_EXCLUDED_PERMISSIONS = [
   'ipd.mar.give', 'ipd.discharge.create', 'lab.sample.collect', 'lab.result.enter', 'lab.result.verify',
   'imaging.exam.perform', 'imaging.report.finalise', 'pharmacy.dispense', 'pharmacy.sale.walkin',
   'billing.payment.create', 'billing.shift.manage', 'billing.deposit.create',
+  'billing.deposit.refund', 'ipd.charge.post', 'ipd.bill.finalize', 'store.count.submit',
 ];
 
 let mysqlPool: mysql.Pool | null = null;
@@ -876,6 +877,33 @@ async function initSqliteSchema(db: Database.Database) {
       decision_note TEXT NULL,
       journal_entry_id INTEGER NULL,
       FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_counts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      count_number TEXT NOT NULL UNIQUE,
+      location TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'submitted',
+      note TEXT NULL,
+      line_count INTEGER NOT NULL DEFAULT 0,
+      variance_count INTEGER NOT NULL DEFAULT 0,
+      variance_value REAL NOT NULL DEFAULT 0,
+      counted_by INTEGER NOT NULL,
+      counted_at TEXT NOT NULL DEFAULT (datetime('now')),
+      decided_by INTEGER NULL,
+      decided_at TEXT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_count_lines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      count_id INTEGER NOT NULL,
+      batch_id INTEGER NOT NULL,
+      item_id INTEGER NOT NULL,
+      system_qty INTEGER NOT NULL,
+      counted_qty INTEGER NOT NULL,
+      unit_cost REAL NOT NULL DEFAULT 0,
+      adjustment_id INTEGER NULL,
+      FOREIGN KEY (count_id) REFERENCES stock_counts(id)
     );
 
     CREATE TABLE IF NOT EXISTS patient_deposits (
@@ -1925,6 +1953,24 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'goods_receipts', 'attachment_ref TEXT NULL');
   safeAddColumn(db, 'goods_receipts', "approval_status TEXT NOT NULL DEFAULT 'approved'");
   safeAddColumn(db, 'goods_receipts', 'destination_location TEXT');
+  safeAddColumn(db, 'stock_adjustments', 'count_id INTEGER NULL');
+  safeAddColumn(db, 'invoices', 'admission_id INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'estimated_total REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'deposit_required REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'estimate_note TEXT NULL');
+  safeAddColumn(db, 'admissions', 'estimate_set_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'deposit_waiver_reason TEXT NULL');
+  safeAddColumn(db, 'admissions', "bill_status TEXT NOT NULL DEFAULT 'open'");
+  safeAddColumn(db, 'admissions', 'bill_submitted_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'bill_submitted_at TEXT NULL');
+  safeAddColumn(db, 'admissions', 'bill_finalized_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'bill_finalized_at TEXT NULL');
+  safeAddColumn(db, 'admissions', 'bill_total REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'bill_balance_due REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'bill_refund_due REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'bill_refunded_amount REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'admissions', 'bill_refunded_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'bill_refunded_at TEXT NULL');
   safeAddColumn(db, 'break_glass_logs', 'reviewed_by INTEGER NULL');
   safeAddColumn(db, 'break_glass_logs', 'reviewed_at TEXT NULL');
   safeAddColumn(db, 'break_glass_logs', 'review_outcome TEXT NULL');
@@ -2500,6 +2546,10 @@ async function ensureExtraPermissionsAndSeeds() {
     ['ipd.bed.bill', 'Inpatient', 'Post daily ward bed charges to inpatient statement'],
     ['billing.shift.reconcile', 'Finance', 'Reconcile closed cashier shifts'],
     ['billing.deposit.create', 'Cashier', 'Collect and apply patient advance deposits'],
+    ['billing.deposit.refund', 'Cashier', 'Refund unused inpatient deposit balance at discharge'],
+    ['ipd.charge.post', 'Inpatient', 'Record ward supplies and medicines used for an inpatient and submit the discharge bill list'],
+    ['ipd.bill.finalize', 'Finance', 'Reconcile the inpatient discharge bill against deposits and finalize it'],
+    ['store.count.submit', 'Store', 'Submit a physical stock count for a department or ward store'],
     ['store.item.read', 'Store', 'View main store, sub-store batches, and expiry alerts'],
     ['store.grn.create', 'Store', 'Receive supplier stock via Goods Received Note (GRN)'],
     ['store.requisition.create', 'Store', 'Submit internal stock requisitions to Main Store'],
@@ -2985,7 +3035,33 @@ async function ensureExtraPermissionsAndSeeds() {
     await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v7_applied', '1')");
   }
 
+  const rbacV8Applied = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'rbac_defaults_v8_applied'"
+  );
+  if (!rbacV8Applied) {
+    const v8Grants: Array<[string, string]> = [
+      ['WRD', 'ipd.charge.post'],
+      ['WRD', 'store.count.submit'],
+      ['STO', 'store.count.submit'],
+      ['PHA', 'store.count.submit'],
+      ['LAB', 'store.count.submit'],
+      ['ACC', 'ipd.bill.finalize'],
+      ['CSH', 'billing.deposit.refund'],
+    ];
+    for (const [rCode, pCode] of v8Grants) {
+      const role = await queryOne<{ id: number }>('SELECT id FROM roles WHERE code = ?', [rCode]);
+      const perm = await queryOne<{ id: number }>('SELECT id FROM permissions WHERE code = ?', [pCode]);
+      if (!role || !perm) continue;
+      const exists = await queryOne('SELECT 1 FROM role_permissions WHERE role_id = ? AND permission_id = ?', [role.id, perm.id]);
+      if (!exists) {
+        await execute('INSERT INTO role_permissions (role_id, permission_id, scope) VALUES (?, ?, ?)', [role.id, perm.id, 'all']);
+      }
+    }
+    await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v8_applied', '1')");
+  }
+
   const extraSeqs: Array<[string, string, number]> = [
+    ['SC', 'SC-26-', 0],
     ['ADM', 'ADM-26-', 10],
     ['GRN', 'GRN-26-', 10],
     ['REQ', 'REQ-26-', 10],
