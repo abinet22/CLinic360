@@ -402,7 +402,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
         }),
       });
       onNotify(
-        `Received ${res.grnNumber} (+${res.baseQty} base units) into ${res.location.replace('_', ' ')}`,
+        `Recorded ${res.grnNumber} (+${res.baseQty} base units for ${res.location.replace('_', ' ')}). Stock is released once Finance approves the GRV.`,
         'success'
       );
       setGrnForm((p) => ({

@@ -28,7 +28,8 @@ import {
   verifyAuditChain,
   writeAuditLog,
 } from './auth.ts';
-import { broadcastClinicEvent, createRealtimeTicket, registerRealtimeClient } from './realtime.ts';
+import { broadcastClinicEvent, createRealtimeTicket, disconnectUserStreams, registerRealtimeClient } from './realtime.ts';
+import { deliverAuthSecret, demoAccountsVisible, hasAuthDeliveryChannel, isDevAuthMode } from './authDelivery.ts';
 import { computePharmacyAnalytics, createPharmacyRouter, type PharmacyRouterDeps } from './pharmacyRoutes.ts';
 
 function maskPatientRecord(p: Record<string, unknown>, user: AuthUser): Record<string, unknown> {
@@ -46,6 +47,28 @@ function maskPatientRecord(p: Record<string, unknown>, user: AuthUser): Record<s
     national_id: canSeeGovId ? p.national_id : p.national_id ? '****' : null,
     insurance_number: canSeeInsurance ? p.insurance_number : p.insurance_number ? '****' : null,
   };
+}
+
+function isOwnEmployeeRecord(user: AuthUser, emp: { id: number; user_id: number | null } | null | undefined): boolean {
+  if (!emp) return false;
+  return (emp.user_id != null && Number(emp.user_id) === user.id) || (user.employeeId != null && Number(user.employeeId) === Number(emp.id));
+}
+
+// Role pairs that must not be held by the same person (segregation of duties).
+const CONFLICTING_ROLE_PAIRS: Array<[string, string, string]> = [
+  ['CSH', 'ACC', 'collecting cash and keeping the ledger'],
+  ['STO', 'ACC', 'receiving goods and approving supplier payables'],
+  ['HRO', 'ACC', 'setting salaries and posting/paying payroll'],
+  ['ADM', 'ACC', 'managing user access and keeping the ledger'],
+  ['ADM', 'CSH', 'managing user access and collecting cash'],
+];
+
+function findRoleConflict(roleCodes: string[]): string | null {
+  const set = new Set(roleCodes);
+  for (const [a, b, why] of CONFLICTING_ROLE_PAIRS) {
+    if (set.has(a) && set.has(b)) return `Roles ${a} and ${b} cannot be combined (${why}).`;
+  }
+  return null;
 }
 
 function normalizePatientType(raw: unknown): { ok: true; value: 'self-pay' | 'insurance' | 'credit' | 'exempt' } | { ok: false; error: string } {
@@ -885,7 +908,7 @@ router.put('/admin/settings', requireAuth, requirePermission('admin.user.manage'
 // AUTHENTICATION & NOTIFICATIONS
 // ---------------------------------------------------------------------------
 router.get('/auth/demo-accounts', async (_req, res) => {
-  if (process.env.SEED_DEMO === 'false') {
+  if (!demoAccountsVisible()) {
     return res.json({ accounts: [] });
   }
   const rows = await query<{
@@ -985,10 +1008,11 @@ router.post('/auth/login', async (req, res) => {
     const nextFails = user.failed_attempts + 1;
     const shouldLock = nextFails >= maxFailed;
     const lockUntil = shouldLock ? nowSql(new Date(now + lockoutMinutes * 60_000)) : null;
-    await execute('UPDATE users SET failed_attempts = ?, locked_until = ?, status = ? WHERE id = ?', [
-      nextFails,
+    // A failed-login lockout is temporary (locked_until). It must not set status = 'locked',
+    // which means an administrator lock and would never expire on its own.
+    await execute('UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?', [
+      shouldLock ? 0 : nextFails,
       lockUntil,
-      shouldLock ? 'locked' : user.status || 'active',
       user.id,
     ]);
     await writeAuditLog({
@@ -1013,6 +1037,10 @@ router.post('/auth/login', async (req, res) => {
   }
 
   if (ctx.twoFaEnabled) {
+    if (!hasAuthDeliveryChannel()) {
+      console.error('[Clinic360] 2FA is enabled for a user but no code delivery channel is configured (set AUTH_CODE_DELIVERY=console).');
+      return res.status(503).json({ error: 'Two-factor code delivery is not configured on this server. Contact your administrator.' });
+    }
     const challengeId = crypto.randomBytes(12).toString('hex');
     const code = String(crypto.randomInt(100000, 999999));
     const expiresAt = nowSql(new Date(Date.now() + 10 * 60_000));
@@ -1022,6 +1050,7 @@ router.post('/auth/login', async (req, res) => {
     );
     const [localPart, domain] = ctx.email.split('@');
     const maskedEmail = `${localPart.slice(0, 2)}***@${domain || 'clinic360.local'}`;
+    deliverAuthSecret({ email: ctx.email, purpose: '2fa', secret: code });
     await writeAuditLog({
       user: ctx,
       action: 'auth.2fa.challenged',
@@ -1034,7 +1063,7 @@ router.post('/auth/login', async (req, res) => {
       requires2fa: true,
       challengeId,
       maskedEmail,
-      devVerificationCode: process.env.SMTP_HOST && process.env.NODE_ENV === 'production' ? undefined : code,
+      devVerificationCode: isDevAuthMode() ? code : undefined,
     });
   }
 
@@ -1171,6 +1200,10 @@ router.post('/auth/forgot-password', async (req, res) => {
     tokenHash,
     expiresAt,
   ]);
+  const delivered = deliverAuthSecret({ email, purpose: 'password_reset', secret: rawToken });
+  if (!delivered) {
+    console.warn('[Clinic360] Password reset requested but no delivery channel is configured (set AUTH_CODE_DELIVERY=console).');
+  }
   await writeAuditLog({
     user: { id: user.id, fullName: user.full_name, roles: [] },
     action: 'auth.password.reset_requested',
@@ -1182,7 +1215,7 @@ router.post('/auth/forgot-password', async (req, res) => {
   res.json({
     ok: true,
     message: 'If an active account matches that email, a reset token has been generated.',
-    devResetToken: process.env.NODE_ENV === 'production' ? undefined : rawToken,
+    devResetToken: isDevAuthMode() ? rawToken : undefined,
   });
 });
 
@@ -1305,6 +1338,7 @@ router.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
 
 router.post('/auth/logout', requireAuth, async (req: AuthRequest, res: Response) => {
   await revokeToken(req.authJti, req.authExp, req.user?.id);
+  if (req.user?.id) disconnectUserStreams(req.user.id);
   clearSessionCookie(req, res);
   await writeAuditLog({
     user: req.user,
@@ -3420,6 +3454,63 @@ router.post('/patients/:id/break-glass', requireAuth, requirePermission('patient
   res.json({ ok: true, grantedAt: nowSql(), expiresAt });
 });
 
+// Break-glass access is self-granted in an emergency, so every use is reviewed afterwards
+// by a manager or auditor who is not the user who invoked it.
+router.get('/break-glass/reviews', requireAuth, requirePermission('audit.read', 'audit.trace'), async (req: AuthRequest, res: Response) => {
+  const pendingOnly = String(req.query.status || 'pending') === 'pending';
+  const rows = await query(
+    `SELECT bg.id, bg.user_id, u.full_name AS user_name, bg.patient_id, p.mrn, p.first_name, p.last_name,
+            bg.reason, bg.created_at, bg.expires_at, bg.reviewed_at, bg.review_outcome, bg.review_note, ru.full_name AS reviewed_by_name
+     FROM break_glass_logs bg
+     INNER JOIN users u ON u.id = bg.user_id
+     INNER JOIN patients p ON p.id = bg.patient_id
+     LEFT JOIN users ru ON ru.id = bg.reviewed_by
+     ${pendingOnly ? 'WHERE bg.reviewed_at IS NULL' : ''}
+     ORDER BY bg.id DESC LIMIT 300`
+  );
+  res.json({ reviews: rows });
+});
+
+router.post('/break-glass/:id/review', requireAuth, requirePermission('audit.read', 'audit.trace'), async (req: AuthRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const outcome = String(req.body?.outcome || '');
+  const note = String(req.body?.note || '').trim();
+  if (!['justified', 'unjustified'].includes(outcome) || note.length < 5) {
+    return res.status(400).json({ error: "Outcome ('justified' or 'unjustified') and a review note (min 5 characters) are required." });
+  }
+  const row = await queryOne<{ id: number; user_id: number; patient_id: number; reviewed_at: string | null }>(
+    'SELECT id, user_id, patient_id, reviewed_at FROM break_glass_logs WHERE id = ?',
+    [id]
+  );
+  if (!row) return res.status(404).json({ error: 'Break-glass record not found.' });
+  if (row.reviewed_at) return res.status(409).json({ error: 'Break-glass record already reviewed.' });
+  if (Number(row.user_id) === req.user!.id) {
+    return res.status(403).json({ error: 'Segregation of duties: you cannot review your own break-glass access.' });
+  }
+  await execute('UPDATE break_glass_logs SET reviewed_by = ?, reviewed_at = ?, review_outcome = ?, review_note = ? WHERE id = ?', [
+    req.user!.id,
+    nowSql(),
+    outcome,
+    note,
+    id,
+  ]);
+  if (outcome === 'unjustified') {
+    // End any remaining access window immediately.
+    await execute('UPDATE break_glass_logs SET expires_at = ? WHERE id = ? AND expires_at > ?', [nowSql(), id, nowSql()]);
+  }
+  await writeAuditLog({
+    user: req.user,
+    action: 'security.break_glass.review',
+    entityType: 'break_glass',
+    entityId: id,
+    patientId: row.patient_id,
+    after: { outcome, reviewedUserId: row.user_id },
+    reason: note,
+    req,
+  });
+  res.json({ ok: true, outcome });
+});
+
 router.post('/patients', requireAuth, requirePermission('patient.create'), async (req: AuthRequest, res: Response) => {
   const {
     first_name,
@@ -3449,7 +3540,24 @@ router.post('/patients', requireAuth, requirePermission('patient.create'), async
   if (!normalizedPt.ok) {
     return res.status(400).json({ error: normalizedPt.error });
   }
-  const resolvedPatientType = normalizedPt.value;
+  const requestedPatientType = normalizedPt.value;
+  const canApprovePayer = hasPermission(req.user!, 'billing.approval.decide');
+  if (requestedPatientType === 'insurance' && (!String(payer_name || '').trim() || !String(insurance_number || '').trim())) {
+    return res.status(400).json({ error: 'Insurance registration requires the insurer (payer_name) and insurance_number.' });
+  }
+  if (requestedPatientType === 'credit' && !String(payer_name || '').trim()) {
+    return res.status(400).json({ error: 'Credit registration requires the credit company (payer_name).' });
+  }
+  // Exempt and credit status turn off pay-before-service gates, so outside approvers
+  // the patient is registered as self-pay and an approval request is queued.
+  const needsPayerApproval = (requestedPatientType === 'exempt' || requestedPatientType === 'credit') && !canApprovePayer;
+  const resolvedPatientType = needsPayerApproval ? 'self-pay' : requestedPatientType;
+  const payerApprovalReason = String(req.body?.payer_change_reason || req.body?.reason || '').trim();
+  if (needsPayerApproval && payerApprovalReason.length < 5) {
+    return res.status(400).json({
+      error: `Registering a patient as ${requestedPatientType} needs a reason (payer_change_reason, min 5 characters); it will be sent for approval.`,
+    });
+  }
 
   const { patient, ticketNumber } = await withTransaction(async () => {
     const mrn = await nextSequence('MRN');
@@ -3471,7 +3579,7 @@ router.post('/patients', requireAuth, requirePermission('patient.create'), async
         blood_group || null,
         cleanAllergies,
         resolvedPatientType,
-        payer_name || null,
+        needsPayerApproval ? null : payer_name || null,
         insurance_number || null,
         national_id || null,
         dob_estimated ? 1 : 0,
@@ -3480,6 +3588,25 @@ router.post('/patients', requireAuth, requirePermission('patient.create'), async
     );
 
     const patientId = inserted.insertId;
+
+    if (needsPayerApproval) {
+      const requestType = requestedPatientType === 'exempt' ? 'payer_exempt' : 'payer_credit';
+      const reasonText =
+        requestType === 'payer_credit' ? `${payerApprovalReason} [payer: ${String(payer_name).trim()}]` : payerApprovalReason;
+      const appRes = await execute(
+        `INSERT INTO approval_requests (request_type, entity_type, entity_id, requested_amount, reason, status, requested_by)
+         VALUES (?, 'patient', ?, 0, ?, 'pending', ?)`,
+        [requestType, patientId, reasonText, req.user!.id]
+      );
+      await createNotification({
+        targetRole: 'MGR',
+        title: requestType === 'payer_exempt' ? 'Patient Fee Exemption Approval Required' : 'Patient Credit Billing Approval Required',
+        message: `${req.user!.fullName} registered patient #${patientId} and requested ${requestedPatientType} status: ${payerApprovalReason}`,
+        severity: 'warning',
+        entityType: 'approval_request',
+        entityId: appRes.insertId,
+      });
+    }
 
     let tNum: string | null = null;
     if (issue_queue_ticket) {
@@ -3595,19 +3722,34 @@ router.patch('/patients/:id', requireAuth, requirePermission('patient.update'), 
   }
 
   const nextPayerType = req.body.patient_type !== undefined ? String(req.body.patient_type) : String(existing.patient_type);
-  const exemptRequested = requestedPayerChanges.includes('patient_type') && nextPayerType === 'exempt' && existing.patient_type !== 'exempt';
+  const nextPayerName = String(req.body.payer_name ?? existing.payer_name ?? '').trim();
+  if (requestedPayerChanges.includes('patient_type') && nextPayerType === 'credit' && !nextPayerName) {
+    return res.status(400).json({ error: 'Credit billing requires the credit company (payer_name).' });
+  }
+  if (
+    requestedPayerChanges.includes('patient_type') &&
+    nextPayerType === 'insurance' &&
+    (!nextPayerName || !String(req.body.insurance_number ?? existing.insurance_number ?? '').trim())
+  ) {
+    return res.status(400).json({ error: 'Insurance billing requires the insurer (payer_name) and insurance_number.' });
+  }
+  const exemptRequested =
+    requestedPayerChanges.includes('patient_type') &&
+    (nextPayerType === 'exempt' || nextPayerType === 'credit') &&
+    existing.patient_type !== nextPayerType;
   if (exemptRequested && !hasPermission(req.user!, 'billing.approval.decide')) {
     const payerReason = String(req.body.payer_change_reason || req.body.reason || '').trim();
+    const requestType = nextPayerType === 'exempt' ? 'payer_exempt' : 'payer_credit';
     const appRes = await execute(
       `INSERT INTO approval_requests (request_type, entity_type, entity_id, requested_amount, reason, status, requested_by)
-       VALUES ('payer_exempt', 'patient', ?, 0, ?, 'pending', ?)`,
-      [id, payerReason, req.user!.id]
+       VALUES (?, 'patient', ?, 0, ?, 'pending', ?)`,
+      [requestType, id, requestType === 'payer_credit' ? `${payerReason} [payer: ${nextPayerName}]` : payerReason, req.user!.id]
     );
     pendingExemptApprovalId = appRes.insertId;
     await createNotification({
       targetRole: 'MGR',
-      title: 'Patient Fee Exemption Approval Required',
-      message: `${req.user!.fullName} requested exempt status for patient #${id}: ${payerReason}`,
+      title: requestType === 'payer_exempt' ? 'Patient Fee Exemption Approval Required' : 'Patient Credit Billing Approval Required',
+      message: `${req.user!.fullName} requested ${nextPayerType} status for patient #${id}: ${payerReason}`,
       severity: 'warning',
       entityType: 'approval_request',
       entityId: pendingExemptApprovalId,
@@ -3867,6 +4009,22 @@ router.post('/appointments', requireAuth, requirePermission('appointment.create'
   if (!patient_id || !doctor_id || !appointment_date || !start_time || !end_time) {
     return res.status(400).json({ error: 'Patient, doctor, date, start time, and end time are required.' });
   }
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (!dateRe.test(String(appointment_date)) || !timeRe.test(String(start_time)) || !timeRe.test(String(end_time))) {
+    return res.status(400).json({ error: 'Use YYYY-MM-DD for the date and 24-hour HH:MM for times.' });
+  }
+  if (String(appointment_date) < (await getClinicToday())) {
+    return res.status(400).json({ error: 'Appointments cannot be booked in the past.' });
+  }
+  const apptPatient = await queryOne<{ id: number }>("SELECT id FROM patients WHERE id = ? AND status = 'active'", [Number(patient_id)]);
+  if (!apptPatient) return res.status(404).json({ error: 'Active patient record not found.' });
+  const apptDoctor = await queryOne<{ id: number }>(
+    `SELECT u.id FROM users u INNER JOIN user_roles ur ON ur.user_id = u.id INNER JOIN roles r ON r.id = ur.role_id
+     WHERE u.id = ? AND u.active = 1 AND r.code = 'DOC' LIMIT 1`,
+    [Number(doctor_id)]
+  );
+  if (!apptDoctor) return res.status(400).json({ error: 'doctor_id must reference an active doctor account.' });
   if (start_time >= end_time) {
     return res.status(400).json({ error: 'End time must be after start time.' });
   }
@@ -3929,6 +4087,21 @@ router.patch('/appointments/:id', requireAuth, requirePermission('appointment.up
   }
 
   const { status, appointment_date, start_time, end_time, reason } = req.body || {};
+  const allowedApptStatuses = ['scheduled', 'checked_in', 'no_show', 'cancelled'];
+  if (status !== undefined && !allowedApptStatuses.includes(String(status))) {
+    return res.status(400).json({ error: `Status must be one of ${allowedApptStatuses.join(', ')}. Appointments complete when their visit closes.` });
+  }
+  if (status === 'scheduled' && existing.status === 'checked_in') {
+    return res.status(409).json({ error: 'A checked-in appointment cannot be moved back to scheduled.' });
+  }
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if ((start_time && !timeRe.test(String(start_time))) || (end_time && !timeRe.test(String(end_time))) || (appointment_date && !dateRe.test(String(appointment_date)))) {
+    return res.status(400).json({ error: 'Use YYYY-MM-DD for the date and 24-hour HH:MM for times.' });
+  }
+  if (start_time && end_time && start_time >= end_time) {
+    return res.status(400).json({ error: 'End time must be after start time.' });
+  }
 
   if (appointment_date && start_time && end_time) {
     const blockConflict = await queryOne<{ start_time: string; end_time: string; block_type: string }>(
@@ -3965,7 +4138,11 @@ router.patch('/appointments/:id', requireAuth, requirePermission('appointment.up
 
     if (status) {
       await execute('UPDATE appointments SET status = ? WHERE id = ?', [status, id]);
-      if (status === 'checked_in' && existing.status !== 'checked_in') {
+      const existingVisit =
+        status === 'checked_in'
+          ? await queryOne<{ id: number }>('SELECT id FROM visits WHERE appointment_id = ? LIMIT 1', [id])
+          : null;
+      if (status === 'checked_in' && existing.status !== 'checked_in' && !existingVisit) {
         const patient = await queryOne<{ patient_type: string; payer_name: string | null }>(
           'SELECT patient_type, payer_name FROM patients WHERE id = ?',
           [existing.patient_id]
@@ -4490,10 +4667,23 @@ router.post('/visits', requireAuth, requirePermission('visit.create'), async (re
     collect_payment = false,
     payment_method = 'cash',
     payment_reference,
+    bypass_reason,
   } = req.body || {};
   if (!patient_id) return res.status(400).json({ error: 'patient_id is required' });
   if (triage_priority === 'emergency' && !hasPermission(req.user!, 'triage.emergency.set')) {
     return res.status(403).json({ error: 'Assigning emergency priority requires triage.emergency.set permission.' });
+  }
+  // Skipping the consultation invoice is a payment-gate bypass: it needs the bypass
+  // permission and a reason, and is recorded like every other bypass.
+  const skipConsultInvoice = generate_consultation_invoice === false || generate_consultation_invoice === 'false';
+  const skipReason = String(bypass_reason || '').trim();
+  if (doctor_id) {
+    const docRole = await queryOne<{ id: number }>(
+      `SELECT u.id FROM users u INNER JOIN user_roles ur ON ur.user_id = u.id INNER JOIN roles r ON r.id = ur.role_id
+       WHERE u.id = ? AND u.active = 1 AND r.code = 'DOC' LIMIT 1`,
+      [Number(doctor_id)]
+    );
+    if (!docRole) return res.status(400).json({ error: 'doctor_id must reference an active doctor account.' });
   }
 
   const result = await withTransaction(async () => {
@@ -4502,6 +4692,17 @@ router.post('/visits', requireAuth, requirePermission('visit.create'), async (re
       [Number(patient_id), 'active']
     );
     if (!patient) return { ok: false as const, error: 'Active patient record not found', httpStatus: 404 };
+    if (
+      skipConsultInvoice &&
+      patient.patient_type === 'self-pay' &&
+      (!hasPermission(req.user!, 'payment.gate.bypass') || skipReason.length < 5)
+    ) {
+      return {
+        ok: false as const,
+        error: 'Registering a self-pay visit without a consultation invoice requires payment.gate.bypass permission and a reason (min 5 characters).',
+        httpStatus: 403,
+      };
+    }
 
     let resolvedRoomId: number | null = null;
     if (clinic_room_id !== undefined && clinic_room_id !== null && clinic_room_id !== '') {
@@ -4530,16 +4731,19 @@ router.post('/visits', requireAuth, requirePermission('visit.create'), async (re
     let consultInvStatus: string | null = null;
     let consultationFee = 0;
 
-    if (generate_consultation_invoice && patient.patient_type !== 'exempt') {
+    if (!skipConsultInvoice && patient.patient_type !== 'exempt') {
       const svcCode = service_code
-        ? String(service_code).trim()
+        ? String(service_code).trim().toUpperCase()
         : visit_type === 'follow_up' || visit_type === 'follow-up'
           ? 'OPD-FU'
           : specialtyToServiceCode(resolvedSpecialty);
       const svc = await queryOne<{ code: string; name: string; unit_price: number }>(
-        'SELECT code, name, unit_price FROM services WHERE code = ?',
+        "SELECT code, name, unit_price FROM services WHERE code = ? AND active = 1 AND category = 'consultation'",
         [svcCode]
       );
+      if (service_code && !svc) {
+        return { ok: false as const, error: `Service ${svcCode} is not an active consultation service.`, httpStatus: 400 };
+      }
       const fee = Number(svc?.unit_price || (svcCode === 'OPD-FU' ? 25.0 : 45.0));
       consultationFee = fee;
       consultInvNum = await nextSequence('INV');
@@ -4674,6 +4878,18 @@ router.post('/visits', requireAuth, requirePermission('visit.create'), async (re
         'INSERT INTO doctor_assignments (visit_id, patient_id, doctor_id, assigned_by, specialty, clinic_room_id, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [inserted.insertId, patient.id, Number(doctor_id), req.user!.id, resolvedSpecialty, resolvedRoomId, 'active', 'Assigned during visit registration']
       );
+    }
+
+    if (skipConsultInvoice && isSelfPay) {
+      await recordPaymentGateBypass({
+        visitId: inserted.insertId,
+        patientId: patient.id,
+        entityType: 'visit_consultation',
+        entityId: inserted.insertId,
+        user: req.user!,
+        reason: `Consultation invoice skipped at registration: ${skipReason}`,
+        req,
+      });
     }
 
     if (triage_priority === 'emergency' && isSelfPay && consultInvId && !paidAtCheckIn) {
@@ -6761,6 +6977,15 @@ router.post('/orders/:type/:id/cancel', requireAuth, requirePermission('order.la
   };
   const cfg = tableMap[orderType];
   if (!cfg) return res.status(400).json({ error: 'Invalid order type (expected lab, imaging, or nursing).' });
+  // Only the ordering discipline (or a billing approver) may cancel an order, since cancelling voids its invoice.
+  const cancelPermsByType: Record<string, string[]> = {
+    lab: ['order.lab.create', 'billing.approval.decide'],
+    imaging: ['order.imaging.create', 'billing.approval.decide'],
+    nursing: ['nursing.procedure.perform', 'billing.approval.decide'],
+  };
+  if (!hasPermission(req.user!, ...cancelPermsByType[orderType])) {
+    return res.status(403).json({ error: `Cancelling a ${orderType} order requires one of [${cancelPermsByType[orderType].join(', ')}].` });
+  }
 
   const result = await withTransaction(async () => {
     const row = await queryOne<{ id: number; visit_id: number; patient_id: number; invoice_id: number | null; status: string }>(
@@ -7143,6 +7368,9 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
 
   if (action === 'amend') {
     if (!hasPermission(req.user!, 'lab.result.verify')) return res.status(403).json({ error: 'Missing lab amendment permission' });
+    if (order.entered_by === req.user!.id) {
+      return res.status(403).json({ error: 'Segregation of duties: a verified result must be amended by someone other than the scientist who entered it.' });
+    }
     if (!['verified', 'amended'].includes(order.status)) {
       return res.status(409).json({ error: 'Only verified or amended lab results can be amended.' });
     }
@@ -7170,6 +7398,15 @@ router.patch('/lab/orders/:id', requireAuth, requirePermission('lab.sample.colle
       after: { result_value: computedSummary, abnormal_flag },
       reason: amend_reason.trim(),
       req,
+    });
+    await createNotification({
+      targetRole: 'DOC',
+      targetUserId: orderDoctorId,
+      title: 'Lab Result Amended',
+      message: `Lab order #${id} result was amended after verification: ${amend_reason.trim()}`,
+      severity: 'warning',
+      entityType: 'lab_order',
+      entityId: id,
     });
     broadcastClinicEvent('lab:updated', { visitId: order.visit_id, orderId: id });
     return res.json({ ok: true });
@@ -8189,9 +8426,12 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
 
     const grnNumber = await nextSequence('GRN');
     const totalCost = Number((baseQty * cost).toFixed(2));
+    // Store receipts are saved as pending GRVs. Stock, the supplier payable and the GL entry
+    // are created only when a different Finance/Manager user approves the GRV.
     const grnRes = await execute(
-      'INSERT INTO goods_receipts (grn_number, supplier_name, invoice_ref, total_cost, notes, received_by) VALUES (?, ?, ?, ?, ?, ?)',
-      [grnNumber, supplier_name.trim(), invoice_ref || null, totalCost, notes || null, req.user!.id]
+      `INSERT INTO goods_receipts (grn_number, supplier_name, invoice_ref, received_date, department_name, approval_status, total_cost, notes, received_by, destination_location)
+       VALUES (?, ?, ?, ?, 'Main Store', 'pending', ?, ?, ?, ?)`,
+      [grnNumber, supplier_name.trim(), invoice_ref || null, todayStr, totalCost, notes || null, req.user!.id, targetLocation]
     );
     await execute(
       `INSERT INTO grn_items (grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, unit_selling_price, received_uom, uom_qty)
@@ -8209,55 +8449,14 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
         packCount,
       ]
     );
-    const batchRes = await execute(
-      `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, received_uom, uom_qty, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
-      [
-        item.id,
-        brand?.id ?? null,
-        targetLocation,
-        batch_number.trim(),
-        cleanExp,
-        baseQty,
-        baseQty,
-        cost,
-        sellPrice,
-        chosenUomName,
-        packCount,
-      ]
-    );
-
-    if (item.medicine_id && targetLocation === 'dispensary') {
-      await syncMedicineFromBatches(item.medicine_id);
-    }
-
-    let jeId: number | null = null;
-    if (totalCost > 0) {
-      const billNumber = await nextSequence('AP');
-      const dueStr = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
-      await execute(
-        `INSERT INTO supplier_bills (bill_number, grn_id, supplier_name, invoice_ref, bill_date, due_date, total_amount, paid_amount, status, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'open', ?)`,
-        [billNumber, grnRes.insertId, supplier_name.trim(), invoice_ref || null, todayStr, dueStr, totalCost, `Auto-posted from ${grnNumber}`]
-      );
-      const je = await postJournalEntry({
-        sourceType: 'grn',
-        sourceId: grnRes.insertId,
-        description: `Inventory receipt ${grnNumber} (${supplier_name.trim()})`,
-        postedBy: req.user!.id,
-        lines: [
-          { accountCode: '1200', debit: totalCost, memo: `${item.code} x ${baseQty}` },
-          { accountCode: '2100', credit: totalCost, memo: `${billNumber} payable to ${supplier_name.trim()}` },
-        ],
-      });
-      jeId = je.entryId;
-    }
-
-    await execute(
-      `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
-       VALUES (?, ?, ?, 'grn_receive', ?, ?, ?, 'goods_receipt', ?, ?, ?)`,
-      [item.id, batchRes.insertId, targetLocation, baseQty, cost, totalCost, grnRes.insertId, jeId, req.user!.id]
-    );
+    await createNotification({
+      targetRole: 'ACC',
+      title: 'GRV Awaiting Approval',
+      message: `${grnNumber} from ${supplier_name.trim()} (${item.code} x ${baseQty}, ${totalCost.toFixed(2)}) awaits Finance approval before stock is released.`,
+      severity: 'info',
+      entityType: 'goods_receipt',
+      entityId: grnRes.insertId,
+    });
 
     await writeAuditLog({
       user: req.user,
@@ -8268,7 +8467,7 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
       req,
     });
 
-    return { ok: true as const, id: grnRes.insertId, grnNumber, baseQty, batchId: batchRes.insertId };
+    return { ok: true as const, id: grnRes.insertId, grnNumber, baseQty, location: targetLocation, approvalStatus: 'pending' };
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
@@ -8347,12 +8546,15 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
   const today = await getClinicToday();
 
   const result = await withTransaction(async () => {
-    const reqRow = await queryOne<{ id: number; req_number: string; to_location: string; status: string }>(
+    const reqRow = await queryOne<{ id: number; req_number: string; to_location: string; status: string; requested_by: number | null }>(
       'SELECT * FROM stock_requisitions WHERE id = ?',
       [reqId]
     );
     if (!reqRow) return { ok: false as const, error: 'Requisition not found', httpStatus: 404 };
     if (reqRow.status !== 'pending') return { ok: false as const, error: 'Requisition already processed.', httpStatus: 409 };
+    if (reqRow.requested_by != null && Number(reqRow.requested_by) === req.user!.id) {
+      return { ok: false as const, error: 'Segregation of duties: a requisition must be issued by someone other than the requester.', httpStatus: 403 };
+    }
 
     const reqItems = await query<{
       id: number;
@@ -8508,7 +8710,9 @@ router.post('/store/batches/:id/block', requireAuth, requirePermission('store.ex
       return { ok: false as const, error: 'Stock batch is already blocked/quarantined.', httpStatus: 409 };
     }
 
-    await execute("UPDATE stock_batches SET status = 'blocked_expired', block_reason = ? WHERE id = ?", [
+    // The blocked quantity is written off (GL 5020 and a negative movement below), so the
+    // batch must not keep counting as on-hand stock in valuation reports.
+    await execute("UPDATE stock_batches SET status = 'blocked_expired', block_reason = ?, qty_on_hand = 0 WHERE id = ?", [
       reason.trim(),
       batchId,
     ]);
@@ -8561,6 +8765,138 @@ router.post('/store/batches/:id/block', requireAuth, requirePermission('store.ex
   res.json(result);
 });
 
+// ---------------------------------------------------------------------------
+// STOCK COUNT ADJUSTMENTS (maker-checker): a storekeeper records a physical count,
+// a different Finance/Manager user approves it, and only then do stock and GL change.
+// ---------------------------------------------------------------------------
+router.get('/store/adjustments', requireAuth, requirePermission('store.item.read', 'accounting.ledger.manage', 'accounting.expense.approve'), async (_req, res) => {
+  const rows = await query(
+    `SELECT sa.*, si.code AS item_code, si.name AS item_name, sb.batch_number,
+            ru.full_name AS requested_by_name, du.full_name AS decided_by_name
+     FROM stock_adjustments sa
+     INNER JOIN store_items si ON si.id = sa.item_id
+     INNER JOIN stock_batches sb ON sb.id = sa.batch_id
+     LEFT JOIN users ru ON ru.id = sa.requested_by
+     LEFT JOIN users du ON du.id = sa.decided_by
+     ORDER BY sa.id DESC LIMIT 300`
+  );
+  res.json({ adjustments: rows });
+});
+
+router.post('/store/adjustments', requireAuth, requirePermission('store.expiry.manage', 'store.requisition.issue'), async (req: AuthRequest, res: Response) => {
+  const { batch_id, counted_qty, reason } = req.body || {};
+  const counted = Math.floor(Number(counted_qty));
+  if (!batch_id || !Number.isFinite(counted) || counted < 0 || String(reason || '').trim().length < 5) {
+    return res.status(400).json({ error: 'Batch, a non-negative counted quantity, and a reason (min 5 characters) are required.' });
+  }
+  const batch = await queryOne<{ id: number; item_id: number; location: string; qty_on_hand: number; unit_cost: number; status: string }>(
+    'SELECT id, item_id, location, qty_on_hand, unit_cost, status FROM stock_batches WHERE id = ?',
+    [Number(batch_id)]
+  );
+  if (!batch) return res.status(404).json({ error: 'Stock batch not found.' });
+  if (batch.status === 'blocked_expired') return res.status(409).json({ error: 'Blocked batches cannot be count-adjusted.' });
+  if (counted === Number(batch.qty_on_hand)) return res.status(400).json({ error: 'Counted quantity equals system quantity; nothing to adjust.' });
+  const pending = await queryOne<{ id: number }>("SELECT id FROM stock_adjustments WHERE batch_id = ? AND status = 'pending' LIMIT 1", [batch.id]);
+  if (pending) return res.status(409).json({ error: 'This batch already has a pending count adjustment.' });
+  const ins = await execute(
+    `INSERT INTO stock_adjustments (batch_id, item_id, location, system_qty, counted_qty, unit_cost, reason, status, requested_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    [batch.id, batch.item_id, batch.location, Number(batch.qty_on_hand), counted, Number(batch.unit_cost || 0), String(reason).trim(), req.user!.id]
+  );
+  await createNotification({
+    targetRole: 'ACC',
+    title: 'Stock Count Adjustment Awaiting Approval',
+    message: `Batch #${batch.id} (${batch.location}): system ${batch.qty_on_hand}, counted ${counted}.`,
+    severity: 'warning',
+    entityType: 'stock_adjustment',
+    entityId: ins.insertId,
+  });
+  await writeAuditLog({
+    user: req.user,
+    action: 'store.adjustment.request',
+    entityType: 'stock_adjustment',
+    entityId: ins.insertId,
+    after: { batch_id: batch.id, system_qty: batch.qty_on_hand, counted_qty: counted },
+    reason: String(reason).trim(),
+    req,
+  });
+  res.status(201).json({ id: ins.insertId, status: 'pending' });
+});
+
+router.post('/store/adjustments/:id/decide', requireAuth, requirePermission('accounting.ledger.manage', 'accounting.expense.approve'), async (req: AuthRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const { decision, decision_note } = req.body || {};
+  if (!['approved', 'rejected'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or rejected.' });
+  const result = await withTransaction(async () => {
+    const adj = await queryOne<{ id: number; batch_id: number; item_id: number; location: string; system_qty: number; counted_qty: number; unit_cost: number; status: string; requested_by: number; reason: string }>(
+      'SELECT * FROM stock_adjustments WHERE id = ?',
+      [id]
+    );
+    if (!adj) return { ok: false as const, error: 'Adjustment not found.', httpStatus: 404 };
+    if (adj.status !== 'pending') return { ok: false as const, error: `Adjustment is already ${adj.status}.`, httpStatus: 409 };
+    if (Number(adj.requested_by) === req.user!.id) {
+      return { ok: false as const, error: 'Segregation of duties: you cannot approve your own stock count.', httpStatus: 403 };
+    }
+    if (decision === 'rejected') {
+      await execute("UPDATE stock_adjustments SET status = 'rejected', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?", [req.user!.id, nowSql(), decision_note || null, id]);
+      return { ok: true as const, status: 'rejected' };
+    }
+    const batch = await queryOne<{ id: number; qty_on_hand: number }>('SELECT id, qty_on_hand FROM stock_batches WHERE id = ?', [adj.batch_id]);
+    if (!batch) return { ok: false as const, error: 'Stock batch no longer exists.', httpStatus: 404 };
+    if (Number(batch.qty_on_hand) !== Number(adj.system_qty)) {
+      return { ok: false as const, error: 'Stock moved since the count was taken. Reject this adjustment and count again.', httpStatus: 409 };
+    }
+    const delta = Number(adj.counted_qty) - Number(adj.system_qty);
+    const value = Number((Math.abs(delta) * Number(adj.unit_cost || 0)).toFixed(2));
+    let jeId: number | null = null;
+    if (value > 0) {
+      const je = await postJournalEntry({
+        sourceType: 'stock_adjustment',
+        sourceId: id,
+        description: `Stock count adjustment #${id} (${delta > 0 ? 'gain' : 'loss'})`,
+        postedBy: req.user!.id,
+        lines:
+          delta < 0
+            ? [
+                { accountCode: '5020', debit: value, memo: `Count shortage ${Math.abs(delta)} units: ${adj.reason}` },
+                { accountCode: '1200', credit: value, memo: `Batch #${adj.batch_id}` },
+              ]
+            : [
+                { accountCode: '1200', debit: value, memo: `Batch #${adj.batch_id}` },
+                { accountCode: '5020', credit: value, memo: `Count surplus ${delta} units: ${adj.reason}` },
+              ],
+      });
+      jeId = je.entryId;
+    }
+    await execute(
+      "UPDATE stock_batches SET qty_on_hand = ?, status = CASE WHEN ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ?",
+      [adj.counted_qty, adj.counted_qty, adj.batch_id]
+    );
+    await execute(
+      `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
+       VALUES (?, ?, ?, 'count_adjustment', ?, ?, ?, 'stock_adjustment', ?, ?, ?)`,
+      [adj.item_id, adj.batch_id, adj.location, delta, Number(adj.unit_cost || 0), delta < 0 ? -value : value, id, jeId, req.user!.id]
+    );
+    await execute("UPDATE stock_adjustments SET status = 'approved', decided_by = ?, decided_at = ?, decision_note = ?, journal_entry_id = ? WHERE id = ?", [req.user!.id, nowSql(), decision_note || null, jeId, id]);
+    if (adj.location === 'dispensary') {
+      const si = await queryOne<{ medicine_id: number | null }>('SELECT medicine_id FROM store_items WHERE id = ?', [adj.item_id]);
+      if (si?.medicine_id) await syncMedicineFromBatches(si.medicine_id);
+    }
+    await writeAuditLog({
+      user: req.user,
+      action: 'store.adjustment.approve',
+      entityType: 'stock_adjustment',
+      entityId: id,
+      after: { delta, value, journalEntryId: jeId },
+      req,
+    });
+    return { ok: true as const, status: 'approved', delta, value };
+  });
+  if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { adjustmentId: id });
+  res.json(result);
+});
+
 router.post(
   '/store/consumptions',
   requireAuth,
@@ -8578,6 +8914,13 @@ router.post(
         String(location_code),
       ]);
       if (!loc) return { ok: false as const, error: 'Invalid department location.', httpStatus: 400 };
+      if ((loc.code === 'main_store' || loc.code === 'dispensary') && !hasPermission(req.user!, 'store.requisition.issue')) {
+        return {
+          ok: false as const,
+          error: 'Department consumption cannot draw from Main Store or Dispensary stock; requisition the items to your department first.',
+          httpStatus: 403,
+        };
+      }
 
       const item = await queryOne<{ id: number; code: string; name: string; medicine_id: number | null }>(
         'SELECT id, code, name, medicine_id FROM store_items WHERE id = ?',
@@ -9393,6 +9736,25 @@ router.post('/ipd/admissions', requireAuth, requirePermission('ipd.admission.cre
   }
   const cleanAcuity = ['stable', 'guarded', 'critical'].includes(String(acuity_level)) ? String(acuity_level) : 'stable';
   const attendingId = attending_doctor_id ? Number(attending_doctor_id) : req.user!.id;
+  const patientRow = await queryOne<{ id: number }>("SELECT id FROM patients WHERE id = ? AND status = 'active'", [Number(patient_id)]);
+  if (!patientRow) return res.status(404).json({ error: 'Active patient record not found.' });
+  const wardRow = await queryOne<{ id: number }>('SELECT id FROM wards WHERE id = ?', [Number(ward_id)]);
+  if (!wardRow) return res.status(404).json({ error: 'Ward not found.' });
+  if (attending_doctor_id) {
+    const docRow = await queryOne<{ id: number }>(
+      `SELECT u.id FROM users u INNER JOIN user_roles ur ON ur.user_id = u.id INNER JOIN roles r ON r.id = ur.role_id
+       WHERE u.id = ? AND u.active = 1 AND r.code = 'DOC' LIMIT 1`,
+      [attendingId]
+    );
+    if (!docRow) return res.status(400).json({ error: 'attending_doctor_id must reference an active doctor account.' });
+  }
+  const openAdmission = await queryOne<{ admission_number: string }>(
+    "SELECT admission_number FROM admissions WHERE patient_id = ? AND status != 'discharged' LIMIT 1",
+    [Number(patient_id)]
+  );
+  if (openAdmission) {
+    return res.status(409).json({ error: `Patient already has an open admission (${openAdmission.admission_number}).` });
+  }
   const admNum = await nextSequence('ADM');
   const resAdm = await execute(
     `INSERT INTO admissions (admission_number, patient_id, visit_id, admitting_doctor_id, attending_doctor_id, acuity_level, ward_id, admission_diagnosis, status)
@@ -10274,6 +10636,16 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
     if (adm.status === 'discharged') {
       return { ok: false as const, error: 'Admission has already been cleared and discharged.', httpStatus: 409 };
     }
+    if (adm.status !== 'discharge_ordered') {
+      const canForce = hasPermission(req.user!, 'ipd.discharge.override') && String(force_clearance_reason || '').trim().length >= 5;
+      if (!canForce) {
+        return {
+          ok: false as const,
+          error: `A signed doctor's discharge order is required before clearance (current status: ${adm.status}).`,
+          httpStatus: 409,
+        };
+      }
+    }
 
     const daysStayed = Math.max(1, Math.ceil((Date.now() - new Date(adm.admitted_at).getTime()) / 86400000));
     const unbilledDays = Math.max(0, daysStayed - Number(adm.bed_days_billed || 0));
@@ -10408,7 +10780,10 @@ router.post('/billing/shifts/close', requireAuth, requirePermission('billing.shi
     return res.status(403).json({ error: 'Can only close your own cashier shift.' });
   }
 
-  const counted = Number(counted_cash ?? 0);
+  const counted = Number(counted_cash);
+  if (counted_cash === undefined || counted_cash === null || counted_cash === '' || !Number.isFinite(counted) || counted < 0) {
+    return res.status(400).json({ error: 'Enter the counted cash amount (0 or more) to close the shift.' });
+  }
   const variance = Number((counted - Number(shift.expected_cash)).toFixed(2));
   if (Math.abs(variance) > 0.01 && !notes?.trim()) {
     return res.status(400).json({
@@ -10416,13 +10791,35 @@ router.post('/billing/shifts/close', requireAuth, requirePermission('billing.shi
     });
   }
 
-  await execute("UPDATE cashier_shifts SET counted_cash = ?, variance = ?, status = 'closed', closed_at = ?, notes = ? WHERE id = ?", [
-    counted,
-    variance,
-    nowSql(),
-    notes || null,
-    shift.id,
-  ]);
+  await withTransaction(async () => {
+    await execute("UPDATE cashier_shifts SET counted_cash = ?, variance = ?, status = 'closed', closed_at = ?, notes = ? WHERE id = ?", [
+      counted,
+      variance,
+      nowSql(),
+      notes || null,
+      shift.id,
+    ]);
+    // Post cash over/short so GL cash (1010) matches the cash actually in the drawer.
+    if (Math.abs(variance) > 0.01) {
+      const amt = Math.abs(variance);
+      await postJournalEntry({
+        sourceType: 'cash_variance',
+        sourceId: shift.id,
+        description: `Cashier shift #${shift.id} cash ${variance < 0 ? 'short' : 'over'}: ${String(notes || '').trim()}`,
+        postedBy: req.user!.id,
+        lines:
+          variance < 0
+            ? [
+                { accountCode: '5410', debit: amt, memo: `Shift #${shift.id} shortage` },
+                { accountCode: '1010', credit: amt, memo: `Shift #${shift.id} drawer short` },
+              ]
+            : [
+                { accountCode: '1010', debit: amt, memo: `Shift #${shift.id} drawer over` },
+                { accountCode: '5410', credit: amt, memo: `Shift #${shift.id} overage` },
+              ],
+      });
+    }
+  });
 
   if (Math.abs(variance) > 0.01) {
     await createNotification({
@@ -10642,7 +11039,7 @@ router.post('/billing/payments', requireAuth, requirePermission('billing.payment
       total_amount: number;
       paid_amount: number;
       status: string;
-    }>('SELECT * FROM invoices WHERE id = ?', [invoice_id]);
+    }>(getDialect() === 'mysql' ? 'SELECT * FROM invoices WHERE id = ? FOR UPDATE' : 'SELECT * FROM invoices WHERE id = ?', [invoice_id]);
     if (!inv) return { ok: false as const, error: 'Invoice not found', httpStatus: 404 };
     if (inv.status === 'paid') {
       return { ok: false as const, error: `Invoice ${inv.invoice_number} is already paid. Duplicate payment blocked.`, httpStatus: 409 };
@@ -11011,12 +11408,16 @@ router.get('/billing/approvals', requireAuth, requirePermission('billing.approva
 
 router.post('/billing/approvals', requireAuth, requirePermission('billing.approval.request'), async (req: AuthRequest, res: Response) => {
   const { request_type, entity_type, entity_id, requested_amount, reason } = req.body || {};
-  const allowedTypes = ['discount', 'refund', 'void_invoice', 'discharge_override', 'payer_exempt'];
+  const allowedTypes = ['discount', 'refund', 'void_invoice', 'discharge_override', 'payer_exempt', 'payer_credit'];
   if (!allowedTypes.includes(String(request_type)) || !entity_id || !reason?.trim()) {
     return res.status(400).json({ error: 'Valid request type, target entity ID, and formal reason are required.' });
   }
   const resolvedEntityType =
-    entity_type || (request_type === 'discharge_override' ? 'admission' : request_type === 'payer_exempt' ? 'patient' : 'invoice');
+    request_type === 'discharge_override'
+      ? 'admission'
+      : request_type === 'payer_exempt' || request_type === 'payer_credit'
+        ? 'patient'
+        : 'invoice';
 
   let parsedAmount: number | null = requested_amount != null && requested_amount !== '' ? Number(requested_amount) : null;
   if (['discount', 'refund'].includes(String(request_type))) {
@@ -11280,6 +11681,17 @@ router.post('/billing/approvals/:id/decide', requireAuth, requirePermission('bil
           entityType: 'admission',
           entityId: reqRow.entity_id,
         });
+      } else if (reqRow.entity_type === 'patient' && reqRow.request_type === 'payer_credit') {
+        const pat = await queryOne<{ id: number; patient_type: string }>('SELECT id, patient_type FROM patients WHERE id = ?', [reqRow.entity_id]);
+        const payerMatch = /\[payer: (.+)\]\s*$/.exec(String(reqRow.reason || ''));
+        const creditPayer = payerMatch ? payerMatch[1].trim() : null;
+        if (pat && creditPayer) {
+          await execute("UPDATE patients SET patient_type = 'credit', payer_name = ? WHERE id = ?", [creditPayer, pat.id]);
+          await execute(
+            "INSERT INTO patient_payer_history (patient_id, from_type, to_type, payer_name, reason, changed_by, approved_by) VALUES (?, ?, 'credit', ?, ?, ?, ?)",
+            [pat.id, pat.patient_type, creditPayer, reqRow.reason, reqRow.requested_by, req.user!.id]
+          );
+        }
       } else if (reqRow.entity_type === 'patient' && reqRow.request_type === 'payer_exempt') {
         const pat = await queryOne<{ id: number; patient_type: string }>('SELECT id, patient_type FROM patients WHERE id = ?', [reqRow.entity_id]);
         if (pat) {
@@ -11650,6 +12062,8 @@ router.post('/admin/users', requireAuth, requirePermission('admin.user.manage'),
   if (requestedRoles.length === 0) {
     return res.status(400).json({ error: 'At least one system role must be explicitly assigned.' });
   }
+  const createRoleConflict = findRoleConflict(requestedRoles);
+  if (createRoleConflict) return res.status(409).json({ error: createRoleConflict });
 
   let resolvedFullName = String(full_name || '').trim();
   let resolvedEmail = String(email || '').trim().toLowerCase();
@@ -11865,9 +12279,11 @@ router.put('/admin/users/:id/roles', requireAuth, requirePermission('admin.user.
   if (roleCodes.length === 0) {
     return res.status(400).json({ error: 'At least one role_code must be assigned.' });
   }
-  if (targetId === req.user!.id && !roleCodes.includes('ADM')) {
-    return res.status(409).json({ error: 'Administrators cannot remove their own ADM role.' });
+  if (targetId === req.user!.id) {
+    return res.status(403).json({ error: 'Segregation of duties: your own roles must be changed by another administrator.' });
   }
+  const roleConflict = findRoleConflict(roleCodes);
+  if (roleConflict) return res.status(409).json({ error: roleConflict });
 
   const target = await queryOne<{ id: number; email: string }>('SELECT id, email FROM users WHERE id = ?', [targetId]);
   if (!target) return res.status(404).json({ error: 'User not found' });
@@ -13914,7 +14330,8 @@ router.post('/accounting/grvs', requireAuth, requirePermission('finance.grv.mana
   res.status(201).json(result);
 });
 
-router.post('/accounting/grvs/:id/decide', requireAuth, requirePermission('finance.grv.manage', 'accounting.ledger.manage'), async (req: AuthRequest, res: Response) => {
+// Approving a GRV creates the supplier payable, so it is a Finance/Manager duty, not a storekeeper one.
+router.post('/accounting/grvs/:id/decide', requireAuth, requirePermission('accounting.ledger.manage', 'accounting.expense.approve'), async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
   const { decision, reason } = req.body || {};
   if (!['approved', 'rejected'].includes(decision)) {
@@ -13989,16 +14406,21 @@ router.post('/accounting/grvs/:id/decide', requireAuth, requirePermission('finan
       entryNumber = je.entryNumber;
     }
 
+    const destLocation = (grn as { destination_location?: string | null }).destination_location || 'main_store';
     for (const ln of items) {
       const bRes = await execute(
-        "INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status) VALUES (?, ?, 'main_store', ?, ?, ?, ?, ?, ?, 'active')",
-        [ln.item_id, ln.brand_sku_id ?? null, ln.batch_number, ln.expiry_date || null, ln.quantity, ln.quantity, ln.unit_cost, Number(ln.unit_selling_price || 0)]
+        "INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
+        [ln.item_id, ln.brand_sku_id ?? null, destLocation, ln.batch_number, ln.expiry_date || null, ln.quantity, ln.quantity, ln.unit_cost, Number(ln.unit_selling_price || 0)]
       );
       await execute(
         `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
-         VALUES (?, ?, 'main_store', 'grn_receive', ?, ?, ?, 'goods_receipt', ?, ?, ?)`,
-        [ln.item_id, bRes.insertId, ln.quantity, ln.unit_cost, Number((ln.quantity * ln.unit_cost).toFixed(2)), id, jeId, req.user!.id]
+         VALUES (?, ?, ?, 'grn_receive', ?, ?, ?, 'goods_receipt', ?, ?, ?)`,
+        [ln.item_id, bRes.insertId, destLocation, ln.quantity, ln.unit_cost, Number((ln.quantity * ln.unit_cost).toFixed(2)), id, jeId, req.user!.id]
       );
+      if (destLocation === 'dispensary') {
+        const si = await queryOne<{ medicine_id: number | null }>('SELECT medicine_id FROM store_items WHERE id = ?', [ln.item_id]);
+        if (si?.medicine_id) await syncMedicineFromBatches(si.medicine_id);
+      }
     }
 
     await execute("UPDATE goods_receipts SET approval_status = 'approved', approved_by = ?, approved_at = ? WHERE id = ?", [req.user!.id, nowSql(), id]);
@@ -15053,6 +15475,9 @@ router.put('/hr/employees/:id', requireAuth, requirePermission('hr.manage'), asy
   const id = Number(req.params.id);
   const existing = await queryOne<{ id: number; user_id: number | null; employee_number: string }>('SELECT id, user_id, employee_number FROM hr_employees WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Employee not found.' });
+  if (isOwnEmployeeRecord(req.user!, existing)) {
+    return res.status(403).json({ error: 'Segregation of duties: HR records, salary, attendance and pay adjustments for yourself must be entered by another HR user.' });
+  }
 
   const b = req.body || {};
   await execute(
@@ -15148,6 +15573,9 @@ router.patch('/hr/employees/:id/status', requireAuth, requirePermission('hr.mana
     [id]
   );
   if (!emp) return res.status(404).json({ error: 'Employee not found.' });
+  if (isOwnEmployeeRecord(req.user!, emp)) {
+    return res.status(403).json({ error: 'Segregation of duties: HR records, salary, attendance and pay adjustments for yourself must be entered by another HR user.' });
+  }
   if ((nextStatus === 'terminated' || nextStatus === 'resigned') && !reason?.trim()) {
     return res.status(400).json({ error: `Formal reason is required when marking an employee as ${nextStatus}.` });
   }
@@ -15271,6 +15699,9 @@ router.post('/hr/attendance', requireAuth, requirePermission('hr.attendance.mana
   const emp = await queryOne<{ id: number; user_id: number | null }>('SELECT id, user_id FROM hr_employees WHERE id = ?', [Number(employee_id)]);
   if (!emp) return res.status(404).json({ error: 'Employee not found.' });
 
+  if (isOwnEmployeeRecord(req.user!, emp)) {
+    return res.status(403).json({ error: 'Segregation of duties: HR records, salary, attendance and pay adjustments for yourself must be entered by another HR user.' });
+  }
   const metrics = computeAttendanceMetrics(check_in, check_out);
   const finalHours = hours_worked !== undefined && hours_worked !== '' ? Number(hours_worked) : metrics.hoursWorked;
   const derivedStatus =
@@ -15321,6 +15752,9 @@ router.put('/hr/attendance/:id', requireAuth, requirePermission('hr.attendance.m
   const id = Number(req.params.id);
   const prev = await queryOne('SELECT * FROM hr_attendance WHERE id = ?', [id]);
   if (!prev) return res.status(404).json({ error: 'Attendance record not found.' });
+  if (isOwnEmployeeRecord(req.user!, { id: Number((prev as { employee_id?: number }).employee_id || 0), user_id: ((prev as { user_id?: number | null }).user_id ?? null) })) {
+    return res.status(403).json({ error: 'Segregation of duties: HR records, salary, attendance and pay adjustments for yourself must be entered by another HR user.' });
+  }
   const { check_in, check_out, status, hours_worked, notes } = req.body || {};
   const metrics = computeAttendanceMetrics(check_in, check_out);
   const finalHours = hours_worked !== undefined && hours_worked !== '' ? Number(hours_worked) : metrics.hoursWorked;
@@ -15355,6 +15789,9 @@ router.post('/hr/contracts', requireAuth, requirePermission('hr.manage'), async 
   const { user_id, employee_code, department_name, contract_type = 'full_time', base_salary, housing_allowance = 0, licence_number, licence_expiry, contract_start, contract_end } = req.body || {};
   if (!user_id || !employee_code?.trim() || !department_name?.trim() || Number(base_salary) <= 0 || !contract_start) {
     return res.status(400).json({ error: 'Staff member, employee code, department, positive base salary, and start date are required.' });
+  }
+  if (Number(user_id) === req.user!.id) {
+    return res.status(403).json({ error: 'Segregation of duties: your own contract and salary must be entered by another HR user.' });
   }
 
   const existing = await queryOne<{ id: number }>('SELECT id FROM staff_contracts WHERE user_id = ?', [Number(user_id)]);
@@ -15618,6 +16055,9 @@ router.post('/hr/adjustments', requireAuth, requirePermission('hr.manage', 'hr.p
   }
   const emp = await queryOne<{ id: number; user_id: number | null }>('SELECT id, user_id FROM hr_employees WHERE id = ?', [Number(employee_id)]);
   if (!emp) return res.status(404).json({ error: 'Employee not found.' });
+  if (isOwnEmployeeRecord(req.user!, emp)) {
+    return res.status(403).json({ error: 'Segregation of duties: HR records, salary, attendance and pay adjustments for yourself must be entered by another HR user.' });
+  }
   const effDate = effective_date || (await getClinicToday());
   const effMonth = effective_month || effDate.slice(0, 7);
 
@@ -16062,6 +16502,9 @@ router.put('/hr/payroll/items/:itemId', requireAuth, requirePermission('finance.
       [itemId]
     );
     if (!item) return { ok: false as const, error: 'Payroll line item not found.', httpStatus: 404 };
+    if (Number((item as { user_id?: number }).user_id) === req.user!.id) {
+      return { ok: false as const, error: 'Segregation of duties: you cannot edit your own payroll line.', httpStatus: 403 };
+    }
     if (!['draft', 'verified'].includes(item.run_status)) {
       return { ok: false as const, error: 'Can only edit payroll items while run is in draft or verified status.', httpStatus: 409 };
     }

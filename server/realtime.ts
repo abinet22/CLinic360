@@ -107,3 +107,20 @@ export function broadcastClinicEvent(
 export function getRealtimeClientCount(): number {
   return clients.size;
 }
+
+/** Close every open event stream for a user (on logout, session revocation or deactivation). */
+export function disconnectUserStreams(userId: number): number {
+  let closed = 0;
+  for (const [id, client] of clients.entries()) {
+    if (client.userId === userId) {
+      try {
+        client.res.end();
+      } catch {
+        // already closed
+      }
+      clients.delete(id);
+      closed += 1;
+    }
+  }
+  return closed;
+}

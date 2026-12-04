@@ -1567,6 +1567,16 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       if (sale.payment_status === 'cancelled') {
         return { ok: false as const, error: 'Sale is already cancelled.', httpStatus: 409 };
       }
+      if (sale.invoice_id) {
+        const partPaid = await queryOne<{ paid_amount: number }>('SELECT paid_amount FROM invoices WHERE id = ?', [sale.invoice_id]);
+        if (Number(partPaid?.paid_amount || 0) > 0) {
+          return {
+            ok: false as const,
+            error: 'This sale has a partly paid invoice. Refund the payment through a Return & Refund request instead of cancelling.',
+            httpStatus: 409,
+          };
+        }
+      }
 
       const saleItems = await query<{ prescription_item_id: number | null; quantity: number }>(
         'SELECT prescription_item_id, quantity FROM pharmacy_sale_items WHERE sale_id = ?',
@@ -2875,6 +2885,20 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
            VALUES (?, ?, 'dispensary', 'opening_stock', ?, ?, ?, 'medicine', ?, ?)`,
           [storeItemId, bRes.insertId, initStock, purchasePrice, Number((initStock * purchasePrice).toFixed(2)), ins.insertId, req.user!.id]
         );
+        const openingValue = Number((initStock * purchasePrice).toFixed(2));
+        if (openingValue > 0) {
+          // Opening stock must hit the inventory GL account, or 1200 understates the stock sub-ledger.
+          await deps.postJournalEntry({
+            sourceType: 'opening_stock',
+            sourceId: ins.insertId,
+            description: `Opening stock for new medicine #${ins.insertId}`,
+            postedBy: req.user!.id,
+            lines: [
+              { accountCode: '1200', debit: openingValue, memo: `Opening stock ${initStock} units` },
+              { accountCode: '3000', credit: openingValue, memo: 'Opening balance equity' },
+            ],
+          });
+        }
         await deps.syncMedicineFromBatches(ins.insertId);
       }
 
@@ -3062,6 +3086,19 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
               "INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, created_by) VALUES (?, ?, 'dispensary', 'opening_stock', ?, ?, ?, 'import', ?, ?)",
               [sId, bRes.insertId, initQty, purchasePrice, Number((initQty * purchasePrice).toFixed(2)), ins.insertId, req.user!.id]
             );
+            const openingValue = Number((initQty * purchasePrice).toFixed(2));
+            if (openingValue > 0) {
+              await deps.postJournalEntry({
+                sourceType: 'opening_stock',
+                sourceId: ins.insertId,
+                description: `Opening stock import for medicine #${ins.insertId}`,
+                postedBy: req.user!.id,
+                lines: [
+                  { accountCode: '1200', debit: openingValue, memo: `Imported opening stock ${initQty} units` },
+                  { accountCode: '3000', credit: openingValue, memo: 'Opening balance equity' },
+                ],
+              });
+            }
             await deps.syncMedicineFromBatches(ins.insertId);
           }
           created += 1;
@@ -3216,11 +3253,18 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
     const today = await deps.getClinicToday();
 
     const result = await withTransaction(async () => {
-      const po = await queryOne<{ id: number; po_number: string; supplier_name: string; status: string }>(
-        'SELECT id, po_number, supplier_name, status FROM pharmacy_purchase_orders WHERE id = ?',
+      const po = await queryOne<{ id: number; po_number: string; supplier_name: string; status: string; created_by: number | null }>(
+        'SELECT id, po_number, supplier_name, status, created_by FROM pharmacy_purchase_orders WHERE id = ?',
         [poId]
       );
       if (!po) return { ok: false as const, error: 'Purchase order not found.', httpStatus: 404 };
+      if (po.created_by != null && Number(po.created_by) === req.user!.id) {
+        return {
+          ok: false as const,
+          error: 'Segregation of duties: goods must be received by someone other than the user who raised the purchase order.',
+          httpStatus: 403,
+        };
+      }
       if (po.status === 'received' || po.status === 'cancelled') {
         return { ok: false as const, error: `Purchase order is already '${po.status}'.`, httpStatus: 409 };
       }

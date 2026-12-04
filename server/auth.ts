@@ -2,12 +2,31 @@ import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { execute, getDialect, query, queryOne, withTransaction } from './db.ts';
-import { consumeRealtimeTicket } from './realtime.ts';
+import { consumeRealtimeTicket, disconnectUserStreams } from './realtime.ts';
 
-if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
-  console.warn('[Clinic360] WARNING: JWT_SECRET is not set; using an ephemeral runtime secret. Set JWT_SECRET in production for persistent sessions.');
+const PLACEHOLDER_JWT_SECRETS = new Set(['clinic360-dev-secret-change-in-production', 'change_me', 'secret']);
+const envJwtSecret = process.env.JWT_SECRET && !PLACEHOLDER_JWT_SECRETS.has(process.env.JWT_SECRET) ? process.env.JWT_SECRET : null;
+if (process.env.JWT_SECRET && !envJwtSecret) {
+  console.warn('[Clinic360] WARNING: JWT_SECRET is set to a published placeholder value and will be ignored.');
 }
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+// Until initJwtSecret() runs, a random secret is used; initJwtSecret() replaces it with the
+// env secret or a secret persisted in system_settings so sessions survive restarts.
+let JWT_SECRET = envJwtSecret || crypto.randomBytes(32).toString('hex');
+
+export async function initJwtSecret(): Promise<void> {
+  if (envJwtSecret) return;
+  const row = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'jwt_signing_secret'"
+  ).catch(() => null);
+  if (row?.setting_value && row.setting_value.length >= 32) {
+    JWT_SECRET = row.setting_value;
+    return;
+  }
+  const generated = crypto.randomBytes(48).toString('hex');
+  await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('jwt_signing_secret', ?)", [generated]);
+  JWT_SECRET = generated;
+  console.warn('[Clinic360] JWT_SECRET not set; generated a signing secret and stored it in system_settings.');
+}
 
 const revokedTokens = new Map<string, number>();
 const sessionLastSeenTouch = new Map<string, number>();
@@ -57,6 +76,7 @@ export async function revokeAllUserSessions(userId: number, revokedBy?: number |
       : 'UPDATE user_sessions SET revoked_at = ?, revoked_by = ? WHERE user_id = ? AND revoked_at IS NULL',
     excludeJti ? [nowStr, revokedBy ?? null, userId, excludeJti] : [nowStr, revokedBy ?? null, userId]
   ).catch(() => ({ affectedRows: 0 }));
+  disconnectUserStreams(userId);
   return Number(upd.affectedRows || activeRows.length);
 }
 
@@ -490,6 +510,11 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
         .trim()
         .toLowerCase();
       const checkOrigin = originHeader || refererHeader;
+      if (!checkOrigin) {
+        // Browsers always send Origin on cross-origin and same-origin fetch POSTs; a cookie-authenticated
+        // write without Origin or Referer cannot be verified as same-site, so refuse it.
+        return res.status(403).json({ error: 'Request origin could not be verified.' });
+      }
       if (checkOrigin && requestHost) {
         try {
           if (new URL(checkOrigin).host.toLowerCase() !== requestHost) {

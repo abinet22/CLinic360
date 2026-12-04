@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { closeDatabase, initDatabase } from './server/db.ts';
 import apiRoutes from './server/routes.ts';
+import { initJwtSecret } from './server/auth.ts';
 
 async function startServer() {
   const app = express();
@@ -12,6 +13,7 @@ async function startServer() {
   app.set('trust proxy', 1);
 
   await initDatabase();
+  await initJwtSecret();
 
   const allowedOrigins = (process.env.CORS_ORIGIN || '')
     .split(',')

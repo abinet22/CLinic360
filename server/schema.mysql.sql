@@ -643,7 +643,16 @@ CREATE TABLE IF NOT EXISTS goods_receipts (
   total_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   notes VARCHAR(255) NULL,
   received_by INT NOT NULL,
-  received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  delivery_date DATE NULL,
+  received_date DATE NULL,
+  department_name VARCHAR(120) NULL,
+  attachment_ref VARCHAR(255) NULL,
+  approval_status VARCHAR(20) NOT NULL DEFAULT 'approved',
+  approved_by INT NULL,
+  approved_at DATETIME NULL,
+  rejected_reason VARCHAR(255) NULL,
+  destination_location VARCHAR(40) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS grn_items (
@@ -684,6 +693,24 @@ CREATE TABLE IF NOT EXISTS stock_requisition_items (
   issued_qty INT NOT NULL DEFAULT 0,
   FOREIGN KEY (requisition_id) REFERENCES stock_requisitions(id),
   FOREIGN KEY (item_id) REFERENCES store_items(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS stock_adjustments (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  batch_id INT NOT NULL,
+  item_id INT NOT NULL,
+  location VARCHAR(40) NOT NULL,
+  system_qty INT NOT NULL,
+  counted_qty INT NOT NULL,
+  unit_cost DECIMAL(12,4) NOT NULL DEFAULT 0,
+  reason VARCHAR(255) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending',
+  requested_by INT NOT NULL,
+  requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  decided_by INT NULL,
+  decided_at DATETIME NULL,
+  decision_note VARCHAR(255) NULL,
+  journal_entry_id INT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS department_consumptions (
@@ -1016,6 +1043,10 @@ CREATE TABLE IF NOT EXISTS break_glass_logs (
   reason VARCHAR(255) NOT NULL,
   expires_at DATETIME NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  reviewed_by INT NULL,
+  reviewed_at DATETIME NULL,
+  review_outcome VARCHAR(20) NULL,
+  review_note VARCHAR(255) NULL,
   INDEX idx_bg_user_pat (user_id, patient_id),
   FOREIGN KEY (user_id) REFERENCES users(id),
   FOREIGN KEY (patient_id) REFERENCES patients(id)

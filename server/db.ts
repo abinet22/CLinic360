@@ -8,6 +8,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 export type DbDialect = 'mysql' | 'sqlite';
 
+// Duties the System Administrator role must never hold (segregation of duties).
+const ADM_EXCLUDED_PERMISSIONS = [
+  'visit.update', 'visit.close', 'consultation.write', 'prescription.create', 'vitals.create',
+  'order.lab.create', 'order.imaging.create', 'nursing.procedure.perform', 'ipd.admission.create',
+  'ipd.mar.give', 'ipd.discharge.create', 'lab.sample.collect', 'lab.result.enter', 'lab.result.verify',
+  'imaging.exam.perform', 'imaging.report.finalise', 'pharmacy.dispense', 'pharmacy.sale.walkin',
+  'billing.payment.create', 'billing.shift.manage', 'billing.deposit.create',
+];
+
 let mysqlPool: mysql.Pool | null = null;
 let sqliteDb: Database.Database | null = null;
 let activeDialect: DbDialect = 'sqlite';
@@ -19,6 +28,18 @@ interface TxContext {
 
 const txStorage = new AsyncLocalStorage<TxContext>();
 let sqliteTxMutex: Promise<void> = Promise.resolve();
+// Resolves when the currently open SQLite transaction ends. SQLite uses one shared
+// connection, so writes issued outside a transaction must wait for it; otherwise they
+// would silently join (and be rolled back with) another request's transaction.
+let sqliteActiveTxDone: Promise<void> | null = null;
+
+/**
+ * A transaction body may return `{ ok: false, ... }` to signal a handled failure.
+ * Such results roll the transaction back, so earlier writes in the body are discarded.
+ */
+function isFailureResult(value: unknown): boolean {
+  return Boolean(value) && typeof value === 'object' && (value as { ok?: unknown }).ok === false;
+}
 
 export function getDialect(): DbDialect {
   return activeDialect;
@@ -80,6 +101,9 @@ export async function execute(sql: string, params: unknown[] = []): Promise<{ in
     }
   }
   if (!sqliteDb) throw new Error('Database not initialized');
+  while (!ctx && sqliteActiveTxDone) {
+    await sqliteActiveTxDone;
+  }
   const stmt = sqliteDb.prepare(sql);
   const info = stmt.run(...params);
   return { insertId: Number(info.lastInsertRowid || 0), affectedRows: Number(info.changes || 0) };
@@ -96,6 +120,10 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
     await conn.beginTransaction();
     try {
       const result = await txStorage.run({ dialect: 'mysql', mysqlConn: conn }, fn);
+      if (isFailureResult(result)) {
+        await conn.rollback().catch(() => {});
+        return result;
+      }
       await conn.commit();
       return result;
     } catch (err) {
@@ -115,10 +143,18 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
   });
 
   await prevMutex;
+  let markTxDone!: () => void;
   try {
     sqliteDb.exec('BEGIN IMMEDIATE');
+    sqliteActiveTxDone = new Promise<void>((resolve) => {
+      markTxDone = resolve;
+    });
     try {
       const result = await txStorage.run({ dialect: 'sqlite' }, fn);
+      if (isFailureResult(result)) {
+        sqliteDb.exec('ROLLBACK');
+        return result;
+      }
       sqliteDb.exec('COMMIT');
       return result;
     } catch (err) {
@@ -130,6 +166,10 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
       throw err;
     }
   } finally {
+    if (markTxDone) {
+      sqliteActiveTxDone = null;
+      markTxDone();
+    }
     releaseMutex();
   }
 }
@@ -816,6 +856,25 @@ async function initSqliteSchema(db: Database.Database) {
       department_note TEXT NULL,
       consumed_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (item_id) REFERENCES store_items(id),
+      FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_adjustments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL,
+      item_id INTEGER NOT NULL,
+      location TEXT NOT NULL,
+      system_qty INTEGER NOT NULL,
+      counted_qty INTEGER NOT NULL,
+      unit_cost REAL NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      requested_by INTEGER NOT NULL,
+      requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+      decided_by INTEGER NULL,
+      decided_at TEXT NULL,
+      decision_note TEXT NULL,
+      journal_entry_id INTEGER NULL,
       FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
     );
 
@@ -1865,6 +1924,11 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'goods_receipts', 'department_name TEXT NULL');
   safeAddColumn(db, 'goods_receipts', 'attachment_ref TEXT NULL');
   safeAddColumn(db, 'goods_receipts', "approval_status TEXT NOT NULL DEFAULT 'approved'");
+  safeAddColumn(db, 'goods_receipts', 'destination_location TEXT');
+  safeAddColumn(db, 'break_glass_logs', 'reviewed_by INTEGER NULL');
+  safeAddColumn(db, 'break_glass_logs', 'reviewed_at TEXT NULL');
+  safeAddColumn(db, 'break_glass_logs', 'review_outcome TEXT NULL');
+  safeAddColumn(db, 'break_glass_logs', 'review_note TEXT NULL');
   safeAddColumn(db, 'goods_receipts', 'approved_by INTEGER NULL');
   safeAddColumn(db, 'goods_receipts', 'approved_at TEXT NULL');
   safeAddColumn(db, 'goods_receipts', 'rejected_reason TEXT NULL');
@@ -2486,17 +2550,24 @@ async function ensureExtraPermissionsAndSeeds() {
     ['pharmacy.settings.manage', 'Pharmacy', 'Configure pharmacy tax/discount rules, printing defaults, and Rx-only restrictions'],
   ];
 
+  const newlyAddedPermCodes: string[] = [];
   for (const [code, module, description] of extraPerms) {
     const existing = await queryOne<{ id: number }>('SELECT id FROM permissions WHERE code = ?', [code]);
     if (!existing) {
       await execute('INSERT INTO permissions (code, module, description) VALUES (?, ?, ?)', [code, module, description]);
+      newlyAddedPermCodes.push(code);
     }
   }
 
-  // Always keep ADM granted any newly added Administration/System permissions
+  // Grant ADM only permissions created in this run (never re-grant ones an admin or a
+  // least-privilege migration removed), and never the clinical/cashier duties ADM must not hold.
   const admRoleAlways = await queryOne<{ id: number }>("SELECT id FROM roles WHERE code = 'ADM'");
-  if (admRoleAlways) {
-    const allPermsAlways = await query<{ id: number }>('SELECT id FROM permissions');
+  if (admRoleAlways && newlyAddedPermCodes.length > 0) {
+    const grantable = newlyAddedPermCodes.filter((c) => !ADM_EXCLUDED_PERMISSIONS.includes(c));
+    const allPermsAlways =
+      grantable.length > 0
+        ? await query<{ id: number }>(`SELECT id FROM permissions WHERE code IN (${grantable.map(() => '?').join(',')})`, grantable)
+        : [];
     for (const perm of allPermsAlways) {
       const exists = await queryOne('SELECT 1 FROM role_permissions WHERE role_id = ? AND permission_id = ?', [
         admRoleAlways.id,
@@ -2893,6 +2964,25 @@ async function ensureExtraPermissionsAndSeeds() {
     }
 
     await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v6_applied', '1')");
+  }
+
+  const rbacV7Applied = await queryOne<{ setting_value: string }>(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'rbac_defaults_v7_applied'"
+  );
+  if (!rbacV7Applied) {
+    // Earlier builds re-granted every permission to ADM on each boot, undoing v6.
+    const v7Revocations: Array<[string, string]> = [
+      ...ADM_EXCLUDED_PERMISSIONS.map((p) => ['ADM', p] as [string, string]),
+    ];
+    for (const [rCode, pCode] of v7Revocations) {
+      await execute(
+        `DELETE FROM role_permissions
+         WHERE role_id = (SELECT id FROM roles WHERE code = ?)
+           AND permission_id = (SELECT id FROM permissions WHERE code = ?)`,
+        [rCode, pCode]
+      );
+    }
+    await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('rbac_defaults_v7_applied', '1')");
   }
 
   const extraSeqs: Array<[string, string, number]> = [
@@ -3308,6 +3398,7 @@ async function ensureExtraPermissionsAndSeeds() {
     ['5230', 'Internet & Communications Expense', 'expense', 'debit'],
     ['5300', 'Medical Equipment Maintenance & Repairs', 'expense', 'debit'],
     ['5400', 'Office, IT & Operational Admin Expense', 'expense', 'debit'],
+    ['5410', 'Cashier Cash Over / Short', 'expense', 'debit'],
   ];
   const coaCount = await queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM chart_of_accounts');
   if (Number(coaCount?.cnt || 0) === 0) {

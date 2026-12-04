@@ -69,6 +69,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
     patient_type: 'self-pay',
     payer_name: '',
     insurance_number: '',
+    payer_change_reason: '',
     dob_estimated: false,
     issue_queue_ticket: true,
     charge_registration_card: true,
@@ -98,6 +99,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
     queue_department: 'TRIAGE',
     chief_complaint: '',
     generate_consultation_invoice: true,
+    bypass_reason: '',
   });
   const [lastCreatedVisit, setLastCreatedVisit] = useState<{
     patientName: string;
@@ -357,6 +359,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
       queue_department: 'TRIAGE',
       chief_complaint: '',
       generate_consultation_invoice: target ? target.patient_type !== 'exempt' : true,
+      bypass_reason: '',
     });
     setShowCreateVisit(true);
   }
@@ -735,6 +738,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
           collect_payment: cashierPayingUpfront,
           payment_method: paymentMethod,
           payment_reference: paymentReference.trim() || undefined,
+          bypass_reason: visitForm.bypass_reason.trim() || undefined,
         }),
       });
       const assignedDept = res.queueDepartment || (res.workflowStage === 'awaiting_payment' ? 'CSH' : 'TRIAGE');
@@ -1559,6 +1563,18 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                     </div>
                   </>
                 )}
+                {(form.patient_type === 'exempt' || form.patient_type === 'credit') && (
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Reason for {form.patient_type} status (sent for manager approval; patient bills as self-pay until approved)
+                    </label>
+                    <input
+                      value={form.payer_change_reason}
+                      onChange={(e) => setForm({ ...form, payer_change_reason: e.target.value })}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Blood Group</label>
                   <select
@@ -2351,6 +2367,16 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                         : ' (Cash-Before-Service)'}
                   </span>
                 </label>
+
+                {visitPatient?.patient_type === 'self-pay' && visitForm.visit_type !== 'walk_in' && !visitForm.generate_consultation_invoice && (
+                  <input
+                    type="text"
+                    value={visitForm.bypass_reason}
+                    onChange={(e) => setVisitForm({ ...visitForm, bypass_reason: e.target.value })}
+                    placeholder="Payment-gate bypass reason (required, logged for audit)"
+                    className="w-full px-2.5 py-1.5 border border-amber-300 rounded text-xs"
+                  />
+                )}
 
                 {canCollectPayment && visitPatient?.patient_type === 'self-pay' && willGenerateConsultInvoice && (
                   <div className="p-3 bg-white border border-slate-200 rounded-md space-y-2.5">
