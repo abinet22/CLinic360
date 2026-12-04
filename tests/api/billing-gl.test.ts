@@ -278,6 +278,24 @@ describe('approvals: discount, void, refund', () => {
   });
 });
 
+describe('shift close', () => {
+  test('a cash shortage posts Dr 5410 cash over/short / Cr cash, and needs a note', async () => {
+    const shift = await srv.db.queryOne<{ id: number; expected_cash: number }>(
+      "SELECT s.id, s.expected_cash FROM cashier_shifts s INNER JOIN users u ON u.id = s.cashier_id WHERE u.email = 'csh@clinic360.local' AND s.status = 'open'"
+    );
+    assert.ok(shift);
+    const short = Number((Number(shift.expected_cash) - 7.5).toFixed(2));
+
+    const noNote = await csh.post('/billing/shifts/close', { shift_id: shift.id, counted_cash: short });
+    assert.equal(noNote.status, 400);
+
+    const res = await csh.post('/billing/shifts/close', { shift_id: shift.id, counted_cash: short, notes: 'Change given twice' });
+    assert.ok(res.status < 300, `close shift: ${res.status} ${JSON.stringify(res.body)}`);
+    assert.deepEqual(netByAccount(await journalLinesFor(srv, 'cash_variance', shift.id)), { '5410': 7.5, '1010': -7.5 });
+    await ensureShiftOpen(csh);
+  });
+});
+
 describe('ledger integrity', () => {
   test('every journal entry in the ledger is balanced and matches its header totals', async () => {
     const rows = await srv.db.query<{ id: number; entry_number: string; total_debit: number; total_credit: number; d: number; c: number }>(

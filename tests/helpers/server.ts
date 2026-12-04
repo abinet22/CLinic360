@@ -25,15 +25,18 @@ export async function startTestServer(): Promise<TestServer> {
   process.env.NODE_ENV = 'test';
   process.env.DB_CLIENT = 'sqlite';
   process.env.SQLITE_PATH = path.join(tmpDir, 'clinic360.test.db');
-  process.env.JWT_SECRET = process.env.JWT_SECRET || 'clinic360-test-secret';
+  // Leave JWT_SECRET unset so the server generates and stores one, as server.ts does.
+  delete process.env.JWT_SECRET;
   delete process.env.MYSQL_URL;
   delete process.env.MYSQL_HOST;
 
   const express = (await import('express')).default;
   const db = await import('../../server/db.ts');
+  const auth = await import('../../server/auth.ts');
   const routes = (await import('../../server/routes.ts')).default;
 
   await db.initDatabase();
+  await auth.initJwtSecret();
 
   const app = express();
   app.set('trust proxy', 1);
