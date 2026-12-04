@@ -9,6 +9,7 @@ import type {
   UserContext,
 } from '../../types';
 
+import { cur } from '../../lib/currency';
 interface PharmacyProcurementPanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -177,7 +178,7 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
           items: validLines,
         }),
       });
-      onNotify(`Purchase Order ${res.poNumber} issued ($${Number(res.totalAmount).toFixed(2)}). Stock remains unchanged until confirmed receiving.`, 'success');
+      onNotify(`Purchase Order ${res.poNumber} issued (${cur()}${Number(res.totalAmount).toFixed(2)}). Stock remains unchanged until confirmed receiving.`, 'success');
       setShowPoModal(false);
       setPoNotes('');
       loadData();
@@ -247,7 +248,7 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
         }
       );
       onNotify(
-        `PO ${res.poNumber} received (${res.status}) · $${Number(res.totalReceivedCost).toFixed(2)} posted to Inventory & AP.`,
+        `PO ${res.poNumber} received (${res.status}) · ${cur()}${Number(res.totalReceivedCost).toFixed(2)} posted to Inventory & AP.`,
         'success'
       );
       setReceivePo(null);
@@ -354,7 +355,7 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
 
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-bold text-sm text-slate-900 tabular-nums mr-2">
-                        ${Number(po.total_amount).toFixed(2)}
+                        {cur()}{Number(po.total_amount).toFixed(2)}
                       </span>
                       <button
                         type="button"
@@ -416,13 +417,13 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
                               {it.received_qty}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums">
-                              ${Number(it.unit_cost).toFixed(2)}
+                              {cur()}{Number(it.unit_cost).toFixed(2)}
                             </td>
                             <td className="py-2 px-3 font-mono text-slate-500">
                               {it.batch_number ? `${it.batch_number} (exp ${it.expiry_date})` : 'Awaiting delivery'}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                              ${Number(it.line_total).toFixed(2)}
+                              {cur()}{Number(it.line_total).toFixed(2)}
                             </td>
                           </tr>
                         ))}
@@ -707,7 +708,7 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
 
               <div className="p-3 bg-slate-50 border border-slate-200 rounded flex items-center justify-between">
                 <span className="text-slate-600">Estimated PO Total (no stock added until confirmed receiving)</span>
-                <span className="font-mono font-bold text-sm text-slate-900 tabular-nums">${poDraftTotal.toFixed(2)}</span>
+                <span className="font-mono font-bold text-sm text-slate-900 tabular-nums">{cur()}{poDraftTotal.toFixed(2)}</span>
               </div>
 
               <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
@@ -907,14 +908,14 @@ export const PharmacyProcurementPanel: React.FC<PharmacyProcurementPanelProps> =
                     <td className="py-2 px-3 font-mono">{it.code}</td>
                     <td className="py-2 px-3 font-medium">{it.medicine_name || `${it.generic_name} ${it.strength}`}</td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums">{it.ordered_qty}</td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(it.unit_cost).toFixed(2)}</td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold">${Number(it.line_total).toFixed(2)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(it.unit_cost).toFixed(2)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold">{cur()}{Number(it.line_total).toFixed(2)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
             <div className="text-right font-mono font-bold text-sm text-slate-900">
-              Total Order Value: ${Number(printPo.total_amount).toFixed(2)}
+              Total Order Value: {cur()}{Number(printPo.total_amount).toFixed(2)}
             </div>
           </div>
         </div>

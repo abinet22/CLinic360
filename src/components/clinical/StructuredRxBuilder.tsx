@@ -3,6 +3,7 @@ import { AlertTriangle, Ban, Check, Edit3, Pill, Plus, Search, StopCircle, Trash
 import { ApiError, apiFetch } from '../../lib/api';
 import type { Prescription, PrescriptionType } from '../../types';
 
+import { cur } from '../../lib/currency';
 export interface RxMedicineOption {
   id: number;
   code: string;
@@ -369,7 +370,7 @@ export const StructuredRxBuilder: React.FC<StructuredRxBuilderProps> = ({
                         const mst = m.main_store_stock_qty ?? m.main_store_stock ?? 0;
                         return (
                           <option key={m.id} value={m.id}>
-                            {m.medicine_name || m.generic_name} {m.strength} ({m.form || 'unit'}) · Disp {st}{mst > 0 ? ` (+Main ${mst})` : ''} · ${Number(m.unit_price).toFixed(2)}
+                            {m.medicine_name || m.generic_name} {m.strength} ({m.form || 'unit'}) · Disp {st}{mst > 0 ? ` (+Main ${mst})` : ''} · {cur()}{Number(m.unit_price).toFixed(2)}
                           </option>
                         );
                       })

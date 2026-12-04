@@ -4,6 +4,7 @@ import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type { Appointment, DoctorBlock, Patient, UserContext } from '../types';
 
+import { cur } from '../lib/currency';
 interface DoctorOption {
   id: number;
   full_name: string;
@@ -671,9 +672,9 @@ export const AppointmentsView: React.FC<AppointmentsViewProps> = ({ user, onNoti
                   onChange={(e) => setForm({ ...form, visit_type: e.target.value })}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white"
                 >
-                  <option value="consultation">Consultation ($45.00)</option>
-                  <option value="follow-up">Follow-up ($25.00)</option>
-                  <option value="checkup">General Checkup ($45.00)</option>
+                  <option value="consultation">Consultation ({cur()}45.00)</option>
+                  <option value="follow-up">Follow-up ({cur()}25.00)</option>
+                  <option value="checkup">General Checkup ({cur()}45.00)</option>
                   <option value="procedure">Minor Procedure</option>
                 </select>
               </div>

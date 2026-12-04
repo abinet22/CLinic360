@@ -51,6 +51,7 @@ import {
   type RxMedicineOption,
 } from './clinical/StructuredRxBuilder';
 
+import { cur } from '../lib/currency';
 interface LabTestCatalog {
   id: number;
   code: string;
@@ -1115,7 +1116,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
               >
                 {labCatalog.map((t) => (
                   <option key={t.id} value={t.id}>
-                    {t.name} (${Number(t.price).toFixed(2)})
+                    {t.name} ({cur()}{Number(t.price).toFixed(2)})
                   </option>
                 ))}
               </select>
@@ -2426,7 +2427,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                     >
                       {labCatalog.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {t.name} (${Number(t.price).toFixed(2)})
+                          {t.name} ({cur()}{Number(t.price).toFixed(2)})
                         </option>
                       ))}
                     </select>
@@ -2565,7 +2566,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                       >
                         {imagingCatalog.map((im) => (
                           <option key={im.id} value={im.id}>
-                            [{im.modality}] {im.name} (${Number(im.price).toFixed(2)})
+                            [{im.modality}] {im.name} ({cur()}{Number(im.price).toFixed(2)})
                           </option>
                         ))}
                       </select>
@@ -2668,7 +2669,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                     >
                       {nursingCatalog.map((svc) => (
                         <option key={svc.id} value={svc.code}>
-                          {svc.code} — {svc.name} (${Number(svc.unit_price).toFixed(2)})
+                          {svc.code} — {svc.name} ({cur()}{Number(svc.unit_price).toFixed(2)})
                         </option>
                       ))}
                     </select>
@@ -2933,7 +2934,7 @@ export const ClinicalOpdView: React.FC<ClinicalOpdViewProps> = ({ user, onNotify
                 >
                   {wards.map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} (${Number(w.daily_tariff).toFixed(2)}/day)
+                      {w.name} ({cur()}{Number(w.daily_tariff).toFixed(2)}/day)
                     </option>
                   ))}
                 </select>

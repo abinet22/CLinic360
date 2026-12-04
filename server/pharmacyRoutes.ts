@@ -3554,7 +3554,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       await deps.createNotification({
         targetRole: 'ACC',
         title: `Pharmacy Return Approval Needed (${retNumber})`,
-        message: `${req.user!.fullName} submitted return ${retNumber} on ${sale.sale_number} ($${totalRefund.toFixed(2)}).`,
+        message: `${req.user!.fullName} submitted return ${retNumber} on ${sale.sale_number} (${totalRefund.toFixed(2)}).`,
         severity: 'warning',
         entityType: 'pharmacy_return',
         entityId: retRes.insertId,

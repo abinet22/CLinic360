@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Printer } from 'lucide-react';
 import type { ExpenseVoucher, FinancePayment, FinanceReceipt, PayrollItem } from '../types';
 
+import { cur } from '../lib/currency';
 export type FinancePrintTarget =
   | { kind: 'payslip'; item: PayrollItem; runNumber: string; payMonth: string }
   | { kind: 'payment'; payment: FinancePayment }
@@ -79,38 +80,38 @@ export const FinancePrintModal: React.FC<Props> = ({ target, onClose }) => {
                 <div className="font-semibold text-slate-900 border-b border-slate-100 pb-1">Earnings</div>
                 <div className="flex justify-between">
                   <span>Basic Salary</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.base_salary).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.base_salary).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Allowances</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.allowances || 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.allowances || 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Overtime Pay</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.overtime_pay || 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.overtime_pay || 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Bonus / Incentives</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.bonus_earnings || 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.bonus_earnings || 0).toFixed(2)}</span>
                 </div>
               </div>
               <div className="border border-slate-200 rounded p-3 space-y-1.5">
                 <div className="font-semibold text-slate-900 border-b border-slate-100 pb-1">Deductions</div>
                 <div className="flex justify-between">
                   <span>PAYE Tax</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.paye_tax ?? 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.paye_tax ?? 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Employee Pension (7%)</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.pension_employee ?? 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.pension_employee ?? 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Loans / Advances / Other</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.other_deductions ?? 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.other_deductions ?? 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between text-slate-500 pt-1 border-t border-slate-100">
                   <span>Employer Pension (11%)</span>
-                  <span className="font-mono tabular-nums">${Number(target.item.pension_employer ?? 0).toFixed(2)}</span>
+                  <span className="font-mono tabular-nums">{cur()}{Number(target.item.pension_employer ?? 0).toFixed(2)}</span>
                 </div>
               </div>
             </div>
@@ -119,10 +120,10 @@ export const FinancePrintModal: React.FC<Props> = ({ target, onClose }) => {
               <div>
                 <div className="font-sans font-semibold text-slate-900">Net Salary Payable</div>
                 <div className="text-[11px] text-slate-600">
-                  Paid: ${Number(target.item.paid_amount || 0).toFixed(2)} · Status: {(target.item.payment_status || 'unpaid').toUpperCase()}
+                  Paid: {cur()}{Number(target.item.paid_amount || 0).toFixed(2)} · Status: {(target.item.payment_status || 'unpaid').toUpperCase()}
                 </div>
               </div>
-              <span className="text-lg font-bold text-teal-900 tabular-nums">${Number(target.item.net_pay).toFixed(2)}</span>
+              <span className="text-lg font-bold text-teal-900 tabular-nums">{cur()}{Number(target.item.net_pay).toFixed(2)}</span>
             </div>
           </div>
         )}
@@ -169,7 +170,7 @@ export const FinancePrintModal: React.FC<Props> = ({ target, onClose }) => {
             </div>
             <div className="flex items-center justify-between p-4 bg-slate-900 text-white rounded font-mono">
               <span className="font-sans font-semibold">Total Disbursed Amount</span>
-              <span className="text-lg font-bold tabular-nums">${Number(target.payment.amount).toFixed(2)}</span>
+              <span className="text-lg font-bold tabular-nums">{cur()}{Number(target.payment.amount).toFixed(2)}</span>
             </div>
             <div className="grid grid-cols-2 gap-8 pt-6 text-center text-slate-500">
               <div className="border-t border-slate-300 pt-2">Prepared By ({target.payment.created_by_name || 'Finance'})</div>
@@ -220,7 +221,7 @@ export const FinancePrintModal: React.FC<Props> = ({ target, onClose }) => {
             </div>
             <div className="flex items-center justify-between p-4 bg-teal-50 border border-teal-200 rounded font-mono">
               <span className="font-sans font-semibold text-slate-900">Total Received</span>
-              <span className="text-lg font-bold text-teal-900 tabular-nums">${Number(target.receipt.amount).toFixed(2)}</span>
+              <span className="text-lg font-bold text-teal-900 tabular-nums">{cur()}{Number(target.receipt.amount).toFixed(2)}</span>
             </div>
           </div>
         )}
@@ -263,7 +264,7 @@ export const FinancePrintModal: React.FC<Props> = ({ target, onClose }) => {
               <div className="flex justify-between">
                 <span className="text-slate-500">Paid / Total</span>
                 <span className="font-mono tabular-nums font-semibold">
-                  ${Number(target.expense.paid_amount || 0).toFixed(2)} / ${Number(target.expense.amount).toFixed(2)}
+                  {cur()}{Number(target.expense.paid_amount || 0).toFixed(2)} / {cur()}{Number(target.expense.amount).toFixed(2)}
                 </span>
               </div>
               <div className="pt-2 border-t border-slate-100">

@@ -19,6 +19,7 @@ import {
   hasInvoiceAccrualJE,
   syncMedicineFromBatches,
   createNotification,
+  cur,
 } from './shared.ts';
 
 const router = createAsyncRouter();
@@ -274,7 +275,7 @@ router.get(
     for (const gi of grnItemsRaw) {
       const gid = Number(gi.grn_id);
       if (!itemsByGrn.has(gid)) itemsByGrn.set(gid, []);
-      itemsByGrn.get(gid)!.push(`${gi.name} (${gi.quantity} × $${Number(gi.unit_cost).toFixed(2)})`);
+      itemsByGrn.get(gid)!.push(`${gi.name} (${gi.quantity} × ${cur()}${Number(gi.unit_cost).toFixed(2)})`);
     }
     for (const g of grvs as Array<Record<string, unknown>>) {
       g.items_summary = (itemsByGrn.get(Number(g.id)) || []).join(', ');
@@ -1464,7 +1465,7 @@ router.post('/accounting/payments', requireAuth, requirePermission('finance.paym
       if (!bill) return { ok: false as const, error: 'Linked supplier bill not found.', httpStatus: 404 };
       const rem = Number((Number(bill.total_amount) - Number(bill.paid_amount)).toFixed(2));
       if (rem <= 0) return { ok: false as const, error: 'Supplier bill is already fully paid.', httpStatus: 409 };
-      if (payAmt > rem + 0.01) return { ok: false as const, error: `Amount exceeds remaining bill balance ($${rem.toFixed(2)}).`, httpStatus: 409 };
+      if (payAmt > rem + 0.01) return { ok: false as const, error: `Amount exceeds remaining bill balance (${cur()}${rem.toFixed(2)}).`, httpStatus: 409 };
       actualPay = Math.min(payAmt, rem);
       const nextPaid = Number((Number(bill.paid_amount) + actualPay).toFixed(2));
       const nextStatus = nextPaid >= Number(bill.total_amount) - 0.01 ? 'paid' : 'partial';
@@ -1478,7 +1479,7 @@ router.post('/accounting/payments', requireAuth, requirePermission('finance.paym
       }
       const rem = Number((Number(ev.amount) - Number(ev.paid_amount || 0)).toFixed(2));
       if (rem <= 0) return { ok: false as const, error: 'Expense voucher is already fully paid.', httpStatus: 409 };
-      if (payAmt > rem + 0.01) return { ok: false as const, error: `Amount exceeds remaining expense balance ($${rem.toFixed(2)}).`, httpStatus: 409 };
+      if (payAmt > rem + 0.01) return { ok: false as const, error: `Amount exceeds remaining expense balance (${cur()}${rem.toFixed(2)}).`, httpStatus: 409 };
       actualPay = Math.min(payAmt, rem);
       const nextPaid = Number((Number(ev.paid_amount || 0) + actualPay).toFixed(2));
       const nextStatus = nextPaid >= Number(ev.amount) - 0.01 ? 'paid' : 'partial';

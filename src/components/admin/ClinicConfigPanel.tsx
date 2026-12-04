@@ -524,7 +524,7 @@ export const ClinicConfigPanel: React.FC<ClinicConfigPanelProps> = ({
                     </td>
                     <td className="py-2.5 px-4 text-slate-700">{sp.department_name || 'Unassigned'}</td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                      {settings.currencySymbol || '$'}
+                      {settings.currencySymbol || 'Br'}
                       {Number(sp.consultation_fee || 0).toFixed(2)}
                     </td>
                     <td className="py-2.5 px-4">

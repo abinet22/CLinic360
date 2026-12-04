@@ -18,6 +18,7 @@ import {
   postInvoiceAccrualJE,
   createNotification,
   createStructuredPrescription,
+  cur,
 } from './shared.ts';
 
 const router = createAsyncRouter();
@@ -1917,7 +1918,7 @@ router.post('/ipd/admissions/:id/clear', requireAuth, requirePermission('ipd.dis
         }
         return {
           ok: false as const,
-          error: `Outstanding balance of $${unpaidBal.toFixed(2)} remains unpaid. Collect payment, apply deposit, or obtain Discharge Override approval.`,
+          error: `Outstanding balance of ${cur()}${unpaidBal.toFixed(2)} remains unpaid. Collect payment, apply deposit, or obtain Discharge Override approval.`,
           httpStatus: 402,
         };
       }

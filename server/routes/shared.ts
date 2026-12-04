@@ -102,14 +102,21 @@ export function parseJsonSetting<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
+// Last known currency symbol, refreshed whenever settings are read; used in messages.
+let cachedCurrencySymbol = 'Br';
+export function cur(): string {
+  return /[A-Za-z]$/.test(cachedCurrencySymbol) ? `${cachedCurrencySymbol} ` : cachedCurrencySymbol;
+}
+
 export async function getClinicSettings() {
   const rows = await query<{ setting_key: string; setting_value: string }>('SELECT setting_key, setting_value FROM system_settings');
   const map = new Map(rows.map((r) => [r.setting_key, r.setting_value]));
+  cachedCurrencySymbol = map.get('currency_symbol') || 'Br';
   const parsedLimit = Number(map.get('expense_auto_post_limit') ?? 100);
   return {
     clinicName: map.get('clinic_name') || 'Clinic360 Central Medical Center',
-    currencyCode: map.get('currency_code') || 'USD',
-    currencySymbol: map.get('currency_symbol') || '$',
+    currencyCode: map.get('currency_code') || 'ETB',
+    currencySymbol: map.get('currency_symbol') || 'Br',
     timezone: map.get('timezone') || 'Africa/Addis_Ababa',
     expenseAutoPostLimit: Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 100,
     profile: parseJsonSetting(map.get('clinic_profile_json'), {

@@ -5,6 +5,7 @@ import { useRealtimeSync } from '../../lib/useRealtimeSync';
 import type { PharmacySale, UserContext } from '../../types';
 import type { PrintDocRequest } from '../PrintDocumentModal';
 
+import { cur } from '../../lib/currency';
 interface PharmacySalesHistoryPanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -190,7 +191,7 @@ export const PharmacySalesHistoryPanel: React.FC<PharmacySalesHistoryPanelProps>
                       <div className="font-mono text-slate-500">{s.mrn || s.customer_phone || 'Walk-In'}</div>
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums">
-                      <div className="font-semibold text-slate-900">${Number(s.total_amount).toFixed(2)}</div>
+                      <div className="font-semibold text-slate-900">{cur()}{Number(s.total_amount).toFixed(2)}</div>
                       <div className="text-slate-500 capitalize">{s.payment_method ? s.payment_method.replace('_', ' ') : 'Unpaid'}</div>
                     </td>
                     <td className="py-3 px-4 capitalize">
@@ -294,7 +295,7 @@ export const PharmacySalesHistoryPanel: React.FC<PharmacySalesHistoryPanelProps>
                       <td className="py-2 px-3 text-right">{it.quantity}</td>
                       <td className="py-2 px-3 text-right text-emerald-700">{it.dispensed_qty}</td>
                       <td className="py-2 px-3 text-right text-amber-700">{it.returned_qty}</td>
-                      <td className="py-2 px-3 text-right font-semibold">${Number(it.line_total).toFixed(2)}</td>
+                      <td className="py-2 px-3 text-right font-semibold">{cur()}{Number(it.line_total).toFixed(2)}</td>
                     </tr>
                   ))}
                 </tbody>

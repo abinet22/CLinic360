@@ -4,6 +4,7 @@ import { apiFetch } from '../../lib/api';
 import { useRealtimeSync } from '../../lib/useRealtimeSync';
 import type { PharmacyReturnRequest, PharmacySale, UserContext } from '../../types';
 
+import { cur } from '../../lib/currency';
 interface PharmacyReturnsPanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -97,7 +98,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
         }),
       });
       onNotify(
-        `Return request ${res.returnNumber} submitted ($${Number(res.totalRefund).toFixed(2)}). Awaiting separate approver review.`,
+        `Return request ${res.returnNumber} submitted (${cur()}${Number(res.totalRefund).toFixed(2)}). Awaiting separate approver review.`,
         'success'
       );
       setReturnReason('');
@@ -128,7 +129,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
       );
       onNotify(
         decision === 'approved'
-          ? `Return ${ret.return_number} approved · Refund $${Number(res.refundAmount).toFixed(2)} · Restocked ${res.restockedUnits} good unit(s).`
+          ? `Return ${ret.return_number} approved · Refund ${cur()}${Number(res.refundAmount).toFixed(2)} · Restocked ${res.restockedUnits} good unit(s).`
           : `Return ${ret.return_number} rejected.`,
         'success'
       );
@@ -181,7 +182,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
                   >
                     {paidSales.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.sale_number} · {s.customer_display || s.customer_name || 'Customer'} (${Number(s.total_amount).toFixed(2)})
+                        {s.sale_number} · {s.customer_display || s.customer_name || 'Customer'} ({cur()}{Number(s.total_amount).toFixed(2)})
                       </option>
                     ))}
                   </select>
@@ -237,7 +238,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
                               {returnable}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                              ${Number(it.unit_price).toFixed(2)}
+                              {cur()}{Number(it.unit_price).toFixed(2)}
                             </td>
                             <td className="py-2.5 px-3 text-right">
                               <input
@@ -344,7 +345,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
                     </div>
 
                     <div className="text-right font-mono tabular-nums">
-                      <div className="text-sm font-bold text-slate-900">Refund ${Number(ret.total_refund_amount).toFixed(2)}</div>
+                      <div className="text-sm font-bold text-slate-900">Refund {cur()}{Number(ret.total_refund_amount).toFixed(2)}</div>
                       {anyNonGood && (
                         <div className="text-[11px] text-amber-800 inline-flex items-center gap-1 mt-0.5">
                           <AlertTriangle className="w-3 h-3" />
@@ -392,7 +393,7 @@ export const PharmacyReturnsPanel: React.FC<PharmacyReturnsPanelProps> = ({ user
                               )}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold">
-                              ${Number(it.refund_amount).toFixed(2)}
+                              {cur()}{Number(it.refund_amount).toFixed(2)}
                             </td>
                           </tr>
                         ))}

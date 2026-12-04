@@ -31,6 +31,7 @@ import type {
   UserContext,
 } from '../types';
 
+import { cur } from '../lib/currency';
 interface StoreInventoryViewProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -465,7 +466,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
           department_note: consumeForm.department_note.trim() || undefined,
         }),
       });
-      onNotify(`Logged usage ${res.consumptionNumber} ($${Number(res.totalCost).toFixed(2)} COGS)`, 'success');
+      onNotify(`Logged usage ${res.consumptionNumber} (${cur()}${Number(res.totalCost).toFixed(2)} COGS)`, 'success');
       setConsumeForm((p) => ({ ...p, department_note: '' }));
       loadStore();
     } catch (err) {
@@ -847,12 +848,12 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                         {b.expiry_date || <span className="text-slate-400">No Expiry</span>}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
-                        ${Number(b.unit_cost || 0).toFixed(2)}
+                        {cur()}{Number(b.unit_cost || 0).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
                         {b.item_type === 'non_medicine' || b.category === 'consumable'
                           ? 'Internal'
-                          : `$${Number(b.effective_selling_price ?? b.unit_selling_price ?? 0).toFixed(2)}`}
+                          : `${cur()}${Number(b.effective_selling_price ?? b.unit_selling_price ?? 0).toFixed(2)}`}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">{b.qty_on_hand}</td>
                       <td className="py-2.5 px-3">
@@ -992,9 +993,9 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                                 <td className="py-2.5 px-3 font-medium text-slate-900">{b.brand_name}</td>
                                 <td className="py-2.5 px-3 text-slate-600">{b.manufacturer || '—'}</td>
                                 <td className="py-2.5 px-3 font-mono text-slate-600">{uomText || `1 ${m.base_uom}`}</td>
-                                <td className="py-2.5 px-3 text-right font-mono tabular-nums">${Number(b.default_unit_cost || 0).toFixed(2)}</td>
+                                <td className="py-2.5 px-3 text-right font-mono tabular-nums">{cur()}{Number(b.default_unit_cost || 0).toFixed(2)}</td>
                                 <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                  {m.item_type === 'non_medicine' ? 'Internal' : `$${Number(b.default_selling_price || 0).toFixed(2)}`}
+                                  {m.item_type === 'non_medicine' ? 'Internal' : `${cur()}${Number(b.default_selling_price || 0).toFixed(2)}`}
                                 </td>
                                 <td className="py-2.5 px-5 text-right font-mono tabular-nums font-semibold text-teal-800">
                                   {si ? `${si.total_qty} (Disp ${si.dispensary_qty})` : '0'}
@@ -1196,7 +1197,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                         <div className="font-mono text-slate-500">{g.invoice_ref || g.notes || 'Direct delivery'}</div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${Number(g.total_cost).toFixed(2)}
+                        {cur()}{Number(g.total_cost).toFixed(2)}
                       </td>
                       <td className="py-3 px-4 text-slate-600">
                         <div>{g.received_by_name || 'Storekeeper'}</div>
@@ -1456,7 +1457,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                             {c.quantity} {c.unit}
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                            ${Number(c.total_cost || 0).toFixed(2)}
+                            {cur()}{Number(c.total_cost || 0).toFixed(2)}
                           </td>
                         </tr>
                       ))
@@ -1695,9 +1696,9 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
                               {r.qty_on_hand} {r.base_uom}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono tabular-nums">${Number(r.unit_cost).toFixed(2)}</td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums">{cur()}{Number(r.unit_cost).toFixed(2)}</td>
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-teal-800">
-                              {r.item_type === 'non_medicine' ? 'Internal' : `$${Number(r.unit_selling_price).toFixed(2)}`}
+                              {r.item_type === 'non_medicine' ? 'Internal' : `${cur()}${Number(r.unit_selling_price).toFixed(2)}`}
                             </td>
                           </tr>
                         ))}
@@ -1713,23 +1714,23 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                     <div className="bg-white border border-slate-200 rounded-lg p-4">
                       <div className="text-[11px] font-medium text-slate-500 uppercase">Total Cost Valuation</div>
                       <div className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900">
-                        ${reportsData.valuation.summary.totalCostValue.toFixed(2)}
+                        {cur()}{reportsData.valuation.summary.totalCostValue.toFixed(2)}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-1">
-                        Med ${reportsData.valuation.summary.medicineCostValue.toFixed(2)} · Supplies ${reportsData.valuation.summary.nonMedCostValue.toFixed(2)}
+                        Med {cur()}{reportsData.valuation.summary.medicineCostValue.toFixed(2)} · Supplies {cur()}{reportsData.valuation.summary.nonMedCostValue.toFixed(2)}
                       </div>
                     </div>
                     <div className="bg-white border border-slate-200 rounded-lg p-4">
                       <div className="text-[11px] font-medium text-slate-500 uppercase">Medicine Retail Valuation</div>
                       <div className="mt-1 text-xl font-bold font-mono tabular-nums text-teal-800">
-                        ${reportsData.valuation.summary.medicineRetailValue.toFixed(2)}
+                        {cur()}{reportsData.valuation.summary.medicineRetailValue.toFixed(2)}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-1">At batch-specific selling prices</div>
                     </div>
                     <div className="bg-white border border-slate-200 rounded-lg p-4">
                       <div className="text-[11px] font-medium text-slate-500 uppercase">Projected Gross Margin</div>
                       <div className="mt-1 text-xl font-bold font-mono tabular-nums text-emerald-700">
-                        ${reportsData.valuation.summary.projectedMargin.toFixed(2)}
+                        {cur()}{reportsData.valuation.summary.projectedMargin.toFixed(2)}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-1">Medicine retail minus cost</div>
                     </div>
@@ -1765,9 +1766,9 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                                 {loc.location.replace('_', ' ')}
                               </td>
                               <td className="py-2.5 px-4 text-right font-mono tabular-nums">{loc.units}</td>
-                              <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">${loc.cost_value.toFixed(2)}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">{cur()}{loc.cost_value.toFixed(2)}</td>
                               <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-teal-800">
-                                ${loc.retail_value.toFixed(2)}
+                                {cur()}{loc.retail_value.toFixed(2)}
                               </td>
                             </tr>
                           ))}
@@ -1800,7 +1801,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                     <div className="bg-white border border-slate-200 rounded-lg p-3.5">
                       <div className="text-[11px] font-medium text-slate-500 uppercase">Cost Value At Risk</div>
                       <div className="mt-1 text-xl font-bold font-mono text-slate-900">
-                        ${reportsData.expiryReport.summary.valueAtRisk.toFixed(2)}
+                        {cur()}{reportsData.expiryReport.summary.valueAtRisk.toFixed(2)}
                       </div>
                     </div>
                   </div>
@@ -1847,7 +1848,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                               <td className="py-2.5 px-3 font-mono tabular-nums">{r.expiry_date}</td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums">{r.days_left}d</td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">{r.qty_on_hand}</td>
-                              <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(r.cost_value).toFixed(2)}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(r.cost_value).toFixed(2)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1887,7 +1888,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                                 <td className="py-2.5 px-4 text-right font-mono tabular-nums">{d.events}</td>
                                 <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">{d.total_units}</td>
                                 <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                  ${d.total_cost.toFixed(2)}
+                                  {cur()}{d.total_cost.toFixed(2)}
                                 </td>
                               </tr>
                             ))
@@ -1926,7 +1927,7 @@ export const StoreInventoryView: React.FC<StoreInventoryViewProps> = ({ user, on
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums">{c.quantity} {c.unit}</td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
-                                ${Number(c.total_cost || 0).toFixed(2)}
+                                {cur()}{Number(c.total_cost || 0).toFixed(2)}
                               </td>
                               <td className="py-2.5 px-4 text-slate-600">{c.consumed_by_name || 'Staff'}</td>
                             </tr>

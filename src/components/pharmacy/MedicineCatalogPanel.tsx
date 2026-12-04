@@ -9,6 +9,7 @@ import type {
   UserContext,
 } from '../../types';
 
+import { cur } from '../../lib/currency';
 interface MedicineCatalogPanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -340,8 +341,8 @@ export const MedicineCatalogPanel: React.FC<MedicineCatalogPanelProps> = ({ user
                         </div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums">
-                        <div className="font-semibold text-slate-900">${Number(m.unit_price || 0).toFixed(2)}</div>
-                        <div className="text-slate-500">Cost ${Number(m.purchase_price || 0).toFixed(2)}</div>
+                        <div className="font-semibold text-slate-900">{cur()}{Number(m.unit_price || 0).toFixed(2)}</div>
+                        <div className="text-slate-500">Cost {cur()}{Number(m.purchase_price || 0).toFixed(2)}</div>
                       </td>
                       <td className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${disp <= 0 ? 'text-red-700' : low ? 'text-amber-700' : 'text-slate-900'}`}>
                         {disp}

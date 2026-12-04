@@ -41,6 +41,7 @@ import {
   type RxMedicineOption,
 } from './clinical/StructuredRxBuilder';
 
+import { cur } from '../lib/currency';
 interface InpatientViewProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -625,7 +626,7 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
         { method: 'POST', body: JSON.stringify({}) }
       );
       onNotify(
-        `Posted ${res.daysToBill} bed day(s) → ${res.invoiceNumber} ($${res.total.toFixed(2)}${res.depositApplied > 0 ? `, $${res.depositApplied.toFixed(2)} auto-applied from deposit` : ''})`,
+        `Posted ${res.daysToBill} bed day(s) → ${res.invoiceNumber} (${cur()}${res.total.toFixed(2)}${res.depositApplied > 0 ? `, ${cur()}${res.depositApplied.toFixed(2)} auto-applied from deposit` : ''})`,
         'success'
       );
       loadIpd();
@@ -796,7 +797,7 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                         {ward.name} <span className="font-mono text-xs text-slate-500">({ward.code})</span>
                       </h3>
                       <div className="text-xs text-slate-500 capitalize">
-                        {(ward as Ward & { department?: string }).department || ward.ward_type || 'Inpatient'} ward · Daily tariff ${Number(ward.daily_tariff).toFixed(2)}
+                        {(ward as Ward & { department?: string }).department || ward.ward_type || 'Inpatient'} ward · Daily tariff {cur()}{Number(ward.daily_tariff).toFixed(2)}
                       </div>
                     </div>
                     <div className="text-xs font-mono text-slate-700 tabular-nums">
@@ -966,13 +967,13 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                         </div>
                         {(adm.unbilled_days ?? 0) > 0 && (
                           <div className="text-amber-700 font-semibold">
-                            Unbilled: {adm.unbilled_days}d (${Number(adm.unbilled_bed_estimate || 0).toFixed(2)})
+                            Unbilled: {adm.unbilled_days}d ({cur()}{Number(adm.unbilled_bed_estimate || 0).toFixed(2)})
                           </div>
                         )}
                         <div className="text-slate-500">
-                          Dep ${Number(adm.deposit_balance || 0).toFixed(2)} · Due{' '}
+                          Dep {cur()}{Number(adm.deposit_balance || 0).toFixed(2)} · Due{' '}
                           <span className={(adm.outstanding_invoices || 0) > 0 ? 'text-red-700 font-semibold' : 'text-emerald-700'}>
-                            ${Number(adm.outstanding_invoices || 0).toFixed(2)}
+                            {cur()}{Number(adm.outstanding_invoices || 0).toFixed(2)}
                           </span>
                         </div>
                       </td>
@@ -1220,7 +1221,7 @@ export const InpatientView: React.FC<InpatientViewProps> = ({ user, onNotify }) 
                 >
                   {wards.map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} (${Number(w.daily_tariff).toFixed(2)}/day)
+                      {w.name} ({cur()}{Number(w.daily_tariff).toFixed(2)}/day)
                     </option>
                   ))}
                 </select>

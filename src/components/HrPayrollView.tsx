@@ -36,6 +36,7 @@ import type {
   UserContext,
 } from '../types';
 
+import { cur } from '../lib/currency';
 interface HrOverview {
   isHrManager: boolean;
   canViewPayroll: boolean;
@@ -567,7 +568,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
           reason: otReason.trim(),
         }),
       });
-      onNotify(`Overtime logged ($${Number(res.computed_amount).toFixed(2)} pending approval).`);
+      onNotify(`Overtime logged (${cur()}${Number(res.computed_amount).toFixed(2)} pending approval).`);
       setOtReason('');
       loadData();
     } catch (err) {
@@ -637,7 +638,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
         }),
       });
       onNotify(
-        `Submitted ${res.payMonth} HR payroll inputs (${res.totalEmployees} active employees, $${Number(res.totalOvertimeAmount).toFixed(2)} OT) to Finance.`
+        `Submitted ${res.payMonth} HR payroll inputs (${res.totalEmployees} active employees, ${cur()}${Number(res.totalOvertimeAmount).toFixed(2)} OT) to Finance.`
       );
       setSubmitNotes('');
       loadData();
@@ -1006,10 +1007,10 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                           <div className="text-[11px] text-slate-400">{emp.email || emp.user_email || ''}</div>
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium">
-                          ${Number(emp.basic_salary).toFixed(2)}
+                          {cur()}{Number(emp.basic_salary).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          ${Number(emp.housing_allowance || 0).toFixed(2)}
+                          {cur()}{Number(emp.housing_allowance || 0).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 font-mono capitalize font-semibold">
                           <span
@@ -1530,8 +1531,8 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-slate-100">
               <h2 className="font-display text-sm font-semibold text-slate-900">Register Employee Overtime</h2>
               <span className="text-xs font-mono text-slate-600 tabular-nums">
-                Est. Rate ${otPreview.rate.toFixed(2)}/hr × {otMult}x ={' '}
-                <strong className="text-teal-800">${otPreview.amount.toFixed(2)}</strong>
+                Est. Rate {cur()}{otPreview.rate.toFixed(2)}/hr × {otMult}x ={' '}
+                <strong className="text-teal-800">{cur()}{otPreview.amount.toFixed(2)}</strong>
               </span>
             </div>
             <form onSubmit={handleCreateOvertime} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs items-end">
@@ -1545,7 +1546,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                 >
                   {activeEmployees.map((e) => (
                     <option key={e.id} value={e.id}>
-                      {e.employee_number} · {e.full_name} (${Number(e.basic_salary).toFixed(0)})
+                      {e.employee_number} · {e.full_name} ({cur()}{Number(e.basic_salary).toFixed(0)})
                     </option>
                   ))}
                 </select>
@@ -1667,10 +1668,10 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">{Number(ot.hours).toFixed(2)}</td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
-                          ${Number(ot.hourly_rate_snapshot).toFixed(2)} × {ot.rate_multiplier}x
+                          {cur()}{Number(ot.hourly_rate_snapshot).toFixed(2)} × {ot.rate_multiplier}x
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          ${Number(ot.computed_amount).toFixed(2)}
+                          {cur()}{Number(ot.computed_amount).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 font-mono capitalize font-semibold">
                           <span
@@ -1876,7 +1877,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                           {adj.effective_month} {adj.recurring ? '· Recurring' : '· One-time'}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                          ${Number(adj.amount).toFixed(2)}
+                          {cur()}{Number(adj.amount).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 font-mono capitalize">
                           <span className={adj.status === 'active' ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
@@ -1941,19 +1942,19 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
                 <div className="text-[11px] text-slate-500">Approved Overtime</div>
                 <div className="font-mono text-base font-semibold text-emerald-700 tabular-nums mt-0.5">
-                  ${submissionPreview.approvedOt.toFixed(2)}
+                  {cur()}{submissionPreview.approvedOt.toFixed(2)}
                 </div>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
                 <div className="text-[11px] text-slate-500">Extra Earnings</div>
                 <div className="font-mono text-base font-semibold text-teal-800 tabular-nums mt-0.5">
-                  ${submissionPreview.extraEarn.toFixed(2)}
+                  {cur()}{submissionPreview.extraEarn.toFixed(2)}
                 </div>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
                 <div className="text-[11px] text-slate-500">Extra Deductions</div>
                 <div className="font-mono text-base font-semibold text-red-700 tabular-nums mt-0.5">
-                  ${submissionPreview.extraDed.toFixed(2)}
+                  {cur()}{submissionPreview.extraDed.toFixed(2)}
                 </div>
               </div>
             </div>
@@ -2011,13 +2012,13 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                           {Number(sub.total_attendance_hours).toFixed(1)}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          ${Number(sub.total_overtime_amount).toFixed(2)}
+                          {cur()}{Number(sub.total_overtime_amount).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          ${Number(sub.total_extra_earnings).toFixed(2)}
+                          {cur()}{Number(sub.total_extra_earnings).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          ${Number(sub.total_extra_deductions).toFixed(2)}
+                          {cur()}{Number(sub.total_extra_deductions).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-4">
                           <span
@@ -2154,7 +2155,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                     <span className="ml-2 font-mono uppercase text-slate-600">{run.status}</span>
                     <span className="mx-2 text-slate-300">·</span>
                     <span className="font-mono tabular-nums">
-                      Gross ${Number(run.total_gross).toFixed(2)} · Net ${Number(run.total_net).toFixed(2)}
+                      Gross {cur()}{Number(run.total_gross).toFixed(2)} · Net {cur()}{Number(run.total_net).toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -2209,14 +2210,14 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                     {run.items.map((it) => (
                       <tr key={it.id}>
                         <td className="py-2 px-4 font-medium text-slate-900">{it.staff_name}</td>
-                        <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.base_salary).toFixed(2)}</td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.base_salary).toFixed(2)}</td>
                         <td className="py-2 px-4 text-right font-mono tabular-nums">
-                          ${(Number(it.allowances) + Number(it.overtime_pay || 0) + Number(it.bonus_earnings || 0)).toFixed(2)}
+                          {cur()}{(Number(it.allowances) + Number(it.overtime_pay || 0) + Number(it.bonus_earnings || 0)).toFixed(2)}
                         </td>
-                        <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.tax_deduction).toFixed(2)}</td>
-                        <td className="py-2 px-4 text-right font-mono font-semibold tabular-nums">${Number(it.net_pay).toFixed(2)}</td>
+                        <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.tax_deduction).toFixed(2)}</td>
+                        <td className="py-2 px-4 text-right font-mono font-semibold tabular-nums">{cur()}{Number(it.net_pay).toFixed(2)}</td>
                         <td className="py-2 px-4 text-right font-mono tabular-nums text-emerald-700">
-                          ${Number(it.paid_amount || 0).toFixed(2)}
+                          {cur()}{Number(it.paid_amount || 0).toFixed(2)}
                         </td>
                       </tr>
                     ))}
@@ -2263,15 +2264,15 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                       <td className="py-2.5 px-4 font-mono capitalize text-emerald-700 font-semibold">
                         {ps.payment_status || ps.run_status}
                       </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(ps.base_salary).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(ps.base_salary).toFixed(2)}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        ${(Number(ps.allowances) + Number(ps.overtime_pay || 0) + Number(ps.bonus_earnings || 0)).toFixed(2)}
+                        {cur()}{(Number(ps.allowances) + Number(ps.overtime_pay || 0) + Number(ps.bonus_earnings || 0)).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        ${Number(ps.tax_deduction).toFixed(2)}
+                        {cur()}{Number(ps.tax_deduction).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono font-semibold text-teal-800 tabular-nums">
-                        ${Number(ps.net_pay).toFixed(2)}
+                        {cur()}{Number(ps.net_pay).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-4 text-right">
                         <button
@@ -2596,7 +2597,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
               <div>
                 <div className="text-slate-500">Compensation</div>
                 <div className="font-mono font-semibold text-slate-900 tabular-nums">
-                  Base ${Number(profileEmp.basic_salary).toFixed(2)} + Allow ${Number(profileEmp.housing_allowance || 0).toFixed(2)}
+                  Base {cur()}{Number(profileEmp.basic_salary).toFixed(2)} + Allow {cur()}{Number(profileEmp.housing_allowance || 0).toFixed(2)}
                 </div>
               </div>
               <div>
@@ -3022,7 +3023,7 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                 <div>
                   <div className="text-slate-500">Compensation</div>
                   <div className="font-mono font-semibold">
-                    Basic ${Number(printProfileEmp.basic_salary).toFixed(2)} · Allowance $
+                    Basic {cur()}{Number(printProfileEmp.basic_salary).toFixed(2)} · Allowance $
                     {Number(printProfileEmp.housing_allowance || 0).toFixed(2)}
                   </div>
                 </div>
@@ -3081,45 +3082,45 @@ export const HrPayrollView: React.FC<Props> = ({ user, onNotify, initialSubTab }
                   <div className="font-semibold text-slate-900 border-b border-slate-100 pb-1">Earnings</div>
                   <div className="flex justify-between">
                     <span>Basic Salary</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.base_salary).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.base_salary).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Allowances</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.allowances || 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.allowances || 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Overtime Pay</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.overtime_pay || 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.overtime_pay || 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Bonus / Incentives</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.bonus_earnings || 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.bonus_earnings || 0).toFixed(2)}</span>
                   </div>
                 </div>
                 <div className="border border-slate-200 rounded p-3 space-y-2">
                   <div className="font-semibold text-slate-900 border-b border-slate-100 pb-1">Deductions</div>
                   <div className="flex justify-between">
                     <span>PAYE Income Tax</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.paye_tax ?? 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.paye_tax ?? 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Employee Pension (7%)</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.pension_employee ?? 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.pension_employee ?? 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Loans / Advances / Other</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.other_deductions ?? 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.other_deductions ?? 0).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-slate-500 pt-1 border-t border-slate-100">
                     <span>Employer Pension (11%)</span>
-                    <span className="font-mono tabular-nums">${Number(printPayslip.pension_employer ?? 0).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(printPayslip.pension_employer ?? 0).toFixed(2)}</span>
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center justify-between p-4 bg-teal-50 border border-teal-200 rounded font-mono">
                 <span className="font-sans font-semibold text-slate-900">Net Salary Payable</span>
-                <span className="text-lg font-bold text-teal-900 tabular-nums">${Number(printPayslip.net_pay).toFixed(2)}</span>
+                <span className="text-lg font-bold text-teal-900 tabular-nums">{cur()}{Number(printPayslip.net_pay).toFixed(2)}</span>
               </div>
               <div className="text-[11px] text-slate-500 font-mono flex justify-between">
                 <span>Payment Status: {(printPayslip.payment_status || printPayslip.run_status).toUpperCase()}</span>

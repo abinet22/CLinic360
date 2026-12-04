@@ -23,6 +23,7 @@ import type {
 } from '../../types';
 import type { PrintDocRequest } from '../PrintDocumentModal';
 
+import { cur } from '../../lib/currency';
 interface PrescriptionsDispensePanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -241,7 +242,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
         onNotify(`${pr.prescription_number || `Rx #${pr.id}`}: marked for external purchase.`, 'success');
       } else {
         onNotify(
-          `Bill ${res.saleNumber || ''} (${res.invoiceNumber}) sent to Cashier · $${Number(res.totalAmount || 0).toFixed(2)}`,
+          `Bill ${res.saleNumber || ''} (${res.invoiceNumber}) sent to Cashier · ${cur()}${Number(res.totalAmount || 0).toFixed(2)}`,
           'success'
         );
       }
@@ -668,7 +669,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                             <div className="flex flex-wrap items-center gap-2 font-mono">
                               <span className="font-bold text-slate-900">{sale.sale_number}</span>
                               {sale.invoice_number && <span className="text-slate-500">· {sale.invoice_number}</span>}
-                              <span className="text-slate-900 font-semibold tabular-nums">${Number(sale.total_amount).toFixed(2)}</span>
+                              <span className="text-slate-900 font-semibold tabular-nums">{cur()}{Number(sale.total_amount).toFixed(2)}</span>
                               <span className="text-slate-300">·</span>
                               <span className={isPaid ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
                                 {sale.payment_status === 'paid'
@@ -745,7 +746,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                                         {si.brand_name ? ` (${si.brand_name})` : ''}
                                       </span>
                                       <span className="font-mono text-slate-500 ml-2">
-                                        Billed {si.quantity} × ${Number(si.unit_price || 0).toFixed(2)} · Dispensed {si.dispensed_qty}
+                                        Billed {si.quantity} × {cur()}{Number(si.unit_price || 0).toFixed(2)} · Dispensed {si.dispensed_qty}
                                         {si.batch_number ? ` · Batch ${si.batch_number}` : ''}
                                       </span>
                                     </div>
@@ -907,7 +908,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                                     return (
                                       <option key={b.id} value={b.id}>
                                         {b.brand_name || it.brand_name || 'Generic'}
-                                        {b.sku_code ? ` [${b.sku_code}]` : ''} · {b.batch_number} · Exp {b.expiry_date || 'No Exp'} · {b.qty_on_hand} avail · ${bPrice.toFixed(2)}/u
+                                        {b.sku_code ? ` [${b.sku_code}]` : ''} · {b.batch_number} · Exp {b.expiry_date || 'No Exp'} · {b.qty_on_hand} avail · {cur()}{bPrice.toFixed(2)}/u
                                       </option>
                                     );
                                   })}
@@ -941,7 +942,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                             <div className={poolAvail <= 0 ? 'text-red-700 font-semibold' : poolAvail < availToBill ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
                               {chosenBatch ? `${batchAvail} / ${poolAvail}` : poolAvail}
                             </div>
-                            <div className="text-[11px] text-slate-600 font-semibold">${unitPrice.toFixed(2)}/u</div>
+                            <div className="text-[11px] text-slate-600 font-semibold">{cur()}{unitPrice.toFixed(2)}/u</div>
                             {mainStoreReserve > 0 && (
                               <div className="text-[10px] text-sky-700">Main Store: {mainStoreReserve}</div>
                             )}
@@ -1000,7 +1001,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                             )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                            ${lineSub.toFixed(2)}
+                            {cur()}{lineSub.toFixed(2)}
                           </td>
                         </tr>
                       );
@@ -1056,9 +1057,9 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                           <div className="flex flex-wrap items-center gap-4">
                             <div className="text-right font-mono tabular-nums">
                               <div className="text-[11px] text-slate-500">
-                                Sub ${subtotal.toFixed(2)} {cfg.taxRatePercent > 0 ? `· Tax $${tax.toFixed(2)}` : ''}
+                                Sub {cur()}{subtotal.toFixed(2)} {cfg.taxRatePercent > 0 ? `· Tax ${cur()}${tax.toFixed(2)}` : ''}
                               </div>
-                              <div className="text-base font-bold text-slate-900">${grandTotal.toFixed(2)}</div>
+                              <div className="text-base font-bold text-slate-900">{cur()}{grandTotal.toFixed(2)}</div>
                             </div>
                             <button
                               type="button"

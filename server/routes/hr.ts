@@ -16,6 +16,7 @@ import {
   assertOpenAccountingPeriod,
   postJournalEntry,
   createNotification,
+  cur,
 } from './shared.ts';
 
 const router = createAsyncRouter();
@@ -1307,7 +1308,7 @@ router.post('/hr/payroll-inputs/submit', requireAuth, requirePermission('hr.payr
   await createNotification({
     targetRole: 'ACC',
     title: 'HR Monthly Payroll Inputs Ready',
-    message: `HR submitted ${payMonth} payroll inputs (${totalEmployees} active employees, $${totalOvertimeAmount.toFixed(2)} approved OT) for Finance payroll generation.`,
+    message: `HR submitted ${payMonth} payroll inputs (${totalEmployees} active employees, ${cur()}${totalOvertimeAmount.toFixed(2)} approved OT) for Finance payroll generation.`,
     severity: 'info',
     entityType: 'hr_monthly_submission',
   });
@@ -1617,7 +1618,7 @@ router.post('/hr/payroll/:id/post', requireAuth, requirePermission('hr.payroll.p
     const totalPension = Number((totalPensionEe + totalPensionEr).toFixed(2));
 
     const lines: Array<{ accountCode: string; debit?: number; credit?: number; memo?: string }> = [
-      { accountCode: '5100', debit: totalExpense, memo: `Gross $${run.total_gross} + Employer Pension $${totalPensionEr}` },
+      { accountCode: '5100', debit: totalExpense, memo: `Gross ${cur()}${run.total_gross} + Employer Pension ${cur()}${totalPensionEr}` },
       { accountCode: '2200', credit: totalNet, memo: `Net salaries payable ${run.pay_month}` },
     ];
     if (totalPaye > 0) lines.push({ accountCode: '2210', credit: totalPaye, memo: `PAYE income tax ${run.pay_month}` });

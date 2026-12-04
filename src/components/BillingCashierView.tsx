@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type { Admission, ApprovalRequest, CashierShift, Invoice, Patient, PatientDeposit, PaymentGateBypass, UserContext } from '../types';
 
+import { cur } from '../lib/currency';
 interface DoctorOption {
   id: number;
   full_name: string;
@@ -415,7 +416,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
           notes: shiftNotes || undefined,
         }),
       });
-      onNotify(`Shift closed · Cash variance: $${res.variance.toFixed(2)}`, 'success');
+      onNotify(`Shift closed · Cash variance: ${cur()}${res.variance.toFixed(2)}`, 'success');
       setCountedCash('');
       setShiftNotes('');
       loadBilling();
@@ -579,7 +580,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
           body: JSON.stringify({ invoice_id: Number(applyInvoiceId) }),
         }
       );
-      onNotify(`Applied $${res.appliedAmount.toFixed(2)} from ${applyDepTarget.deposit_number} (${res.invoiceStatus})`, 'success');
+      onNotify(`Applied ${cur()}${res.appliedAmount.toFixed(2)} from ${applyDepTarget.deposit_number} (${res.invoiceStatus})`, 'success');
       setApplyDepTarget(null);
       setApplyInvoiceId('');
       loadBilling();
@@ -616,11 +617,11 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                 <div className="font-semibold text-slate-900">
                   Active Cashier Shift #{myOpenShift.id} · Expected Cash:{' '}
                   <span className="font-mono text-teal-800 tabular-nums">
-                    ${Number(myOpenShift.expected_cash).toFixed(2)}
+                    {cur()}{Number(myOpenShift.expected_cash).toFixed(2)}
                   </span>
                 </div>
                 <div className="text-slate-500 mt-0.5 font-mono">
-                  Opened {myOpenShift.opened_at} · Float ${Number(myOpenShift.opening_float).toFixed(2)}
+                  Opened {myOpenShift.opened_at} · Float {cur()}{Number(myOpenShift.opening_float).toFixed(2)}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -867,13 +868,13 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 max-w-[260px]">
-                        {inv.items.map((it) => `${it.description} ($${Number(it.line_total).toFixed(2)})`).join(' · ')}
+                        {inv.items.map((it) => `${it.description} (${cur()}${Number(it.line_total).toFixed(2)})`).join(' · ')}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap">
-                        <div className="font-semibold text-slate-900">${Number(inv.total_amount).toFixed(2)}</div>
+                        <div className="font-semibold text-slate-900">{cur()}{Number(inv.total_amount).toFixed(2)}</div>
                         <div className="text-slate-500">
-                          Paid ${Number(inv.paid_amount).toFixed(2)}
-                          {inv.discount_amount > 0 && ` (-$${Number(inv.discount_amount).toFixed(2)})`}
+                          Paid {cur()}{Number(inv.paid_amount).toFixed(2)}
+                          {inv.discount_amount > 0 && ` (-${cur()}${Number(inv.discount_amount).toFixed(2)})`}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs">
@@ -970,9 +971,9 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                         <div className="font-mono text-slate-500">{d.mrn}</div>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-600">{d.admission_number || 'General Wallet'}</td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums">${Number(d.amount).toFixed(2)}</td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">{cur()}{Number(d.amount).toFixed(2)}</td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-teal-800">
-                        ${Number(d.remaining_amount).toFixed(2)}
+                        {cur()}{Number(d.remaining_amount).toFixed(2)}
                       </td>
                       <td className="py-3 px-4 capitalize">
                         <span className={d.status === 'active' ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
@@ -1044,7 +1045,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                     </td>
                     <td className="py-3 px-4 text-xs">
                       {ar.requested_amount !== null && (
-                        <div className="font-mono font-semibold text-slate-900">-${Number(ar.requested_amount).toFixed(2)}</div>
+                        <div className="font-mono font-semibold text-slate-900">-{cur()}{Number(ar.requested_amount).toFixed(2)}</div>
                       )}
                       <div className="text-slate-600">{ar.reason}</div>
                     </td>
@@ -1172,10 +1173,10 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                 <tr key={s.id}>
                   <td className="py-3 px-4 font-mono">#{s.id} · {s.opened_at}</td>
                   <td className="py-3 px-4 font-medium text-slate-900">{s.cashier_name}</td>
-                  <td className="py-3 px-4 text-right font-mono tabular-nums">${Number(s.opening_float).toFixed(2)}</td>
-                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">${Number(s.expected_cash).toFixed(2)}</td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums">{cur()}{Number(s.opening_float).toFixed(2)}</td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">{cur()}{Number(s.expected_cash).toFixed(2)}</td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums">
-                    {s.counted_cash !== null ? `$${Number(s.counted_cash).toFixed(2)} (${Number(s.variance || 0).toFixed(2)})` : '—'}
+                    {s.counted_cash !== null ? `${cur()}${Number(s.counted_cash).toFixed(2)} (${Number(s.variance || 0).toFixed(2)})` : '—'}
                   </td>
                   <td className="py-3 px-4 capitalize font-medium">
                     <span className={s.status === 'reconciled' ? 'text-emerald-700' : s.status === 'closed' ? 'text-amber-700' : 'text-teal-800'}>
@@ -1248,9 +1249,9 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                             </div>
                             <div className="font-mono text-slate-500">{inv.mrn || inv.customer_phone || 'WALK-IN'}</div>
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">${Number(inv.total_amount).toFixed(2)}</td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums">{cur()}{Number(inv.total_amount).toFixed(2)}</td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                            ${balance.toFixed(2)}
+                            {cur()}{balance.toFixed(2)}
                           </td>
                           <td className="py-3 px-4 capitalize font-medium text-slate-700">{inv.status.replace('_', ' ')}</td>
                           <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
@@ -1334,7 +1335,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-4">
               <div className="text-xs text-slate-500">Net Collected</div>
               <div className="text-xl font-display font-semibold text-teal-800 mt-1 font-mono tabular-nums">
-                ${payReportRows.reduce((s, r) => s + Number(r.total_amount || 0), 0).toFixed(2)}
+                {cur()}{payReportRows.reduce((s, r) => s + Number(r.total_amount || 0), 0).toFixed(2)}
               </div>
             </div>
           </div>
@@ -1364,7 +1365,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                         <td className="py-3 px-4 capitalize text-slate-700">{row.payment_method.replace('_', ' ')}</td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums">{row.tx_count}</td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          ${Number(row.total_amount).toFixed(2)}
+                          {cur()}{Number(row.total_amount).toFixed(2)}
                         </td>
                       </tr>
                     ))}
@@ -1478,7 +1479,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                 >
                   {services.map((s) => (
                     <option key={s.id} value={s.code}>
-                      {s.name} — ${Number(s.unit_price).toFixed(2)}
+                      {s.name} — {cur()}{Number(s.unit_price).toFixed(2)}
                     </option>
                   ))}
                 </select>
@@ -1667,7 +1668,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
             </div>
             <form onSubmit={handleApplyDeposit} className="p-6 space-y-4">
               <div className="text-xs text-slate-600">
-                Available Credit: <strong className="font-mono text-teal-800">${Number(applyDepTarget.remaining_amount).toFixed(2)}</strong> for{' '}
+                Available Credit: <strong className="font-mono text-teal-800">{cur()}{Number(applyDepTarget.remaining_amount).toFixed(2)}</strong> for{' '}
                 <strong className="text-slate-900">{applyDepTarget.first_name} {applyDepTarget.last_name}</strong>
               </div>
               <div>
@@ -1687,7 +1688,7 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                     )
                     .map((inv) => (
                       <option key={inv.id} value={inv.id}>
-                        {inv.invoice_number} — Balance ${(Number(inv.total_amount) - Number(inv.paid_amount)).toFixed(2)}
+                        {inv.invoice_number} — Balance {cur()}{(Number(inv.total_amount) - Number(inv.paid_amount)).toFixed(2)}
                       </option>
                     ))}
                 </select>
@@ -1757,13 +1758,13 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                 {receiptPreview.items.map((it, idx) => (
                   <div key={idx} className="flex justify-between">
                     <span>{it.description} × {it.quantity}</span>
-                    <span className="font-mono tabular-nums">${Number(it.line_total).toFixed(2)}</span>
+                    <span className="font-mono tabular-nums">{cur()}{Number(it.line_total).toFixed(2)}</span>
                   </div>
                 ))}
               </div>
               <div className="flex justify-between items-center font-mono text-sm font-bold text-slate-900">
                 <span>Amount Paid</span>
-                <span className="tabular-nums">${Number(receiptPreview.receipt.amount).toFixed(2)}</span>
+                <span className="tabular-nums">{cur()}{Number(receiptPreview.receipt.amount).toFixed(2)}</span>
               </div>
               <div className="text-xs text-slate-500 flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5" />
@@ -1990,10 +1991,10 @@ export const BillingCashierView: React.FC<BillingCashierViewProps> = ({
                     }}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
                   >
-                    <option value="General Medicine">General Medicine ($45.00)</option>
-                    <option value="Pediatrics">Pediatrics ($55.00)</option>
-                    <option value="Gynecology">Gynecology ($65.00)</option>
-                    <option value="Dermatology">Dermatology ($60.00)</option>
+                    <option value="General Medicine">General Medicine ({cur()}45.00)</option>
+                    <option value="Pediatrics">Pediatrics ({cur()}55.00)</option>
+                    <option value="Gynecology">Gynecology ({cur()}65.00)</option>
+                    <option value="Dermatology">Dermatology ({cur()}60.00)</option>
                   </select>
                 </div>
                 <div>

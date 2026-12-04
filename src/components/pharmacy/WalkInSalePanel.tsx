@@ -11,6 +11,7 @@ import type {
 } from '../../types';
 import type { PrintDocRequest } from '../PrintDocumentModal';
 
+import { cur } from '../../lib/currency';
 interface WalkInSalePanelProps {
   user: UserContext;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -171,7 +172,7 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
         }),
       });
       onNotify(
-        `Walk-in bill ${res.saleNumber} (${res.invoiceNumber}) sent to Cashier for ${res.customerName} · $${Number(res.totalAmount).toFixed(2)}`,
+        `Walk-in bill ${res.saleNumber} (${res.invoiceNumber}) sent to Cashier for ${res.customerName} · ${cur()}${Number(res.totalAmount).toFixed(2)}`,
         'success'
       );
       setCart([]);
@@ -287,7 +288,7 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
                         {avail}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
-                        ${Number(m.unit_price || 0).toFixed(2)}
+                        {cur()}{Number(m.unit_price || 0).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-4 text-right">
                         <button
@@ -412,7 +413,7 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
                         {c.medicine.medicine_name || c.medicine.generic_name}
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
-                        ${Number(c.medicine.unit_price).toFixed(2)} / unit
+                        {cur()}{Number(c.medicine.unit_price).toFixed(2)} / unit
                       </div>
                     </div>
                     <input
@@ -424,7 +425,7 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
                       className="w-16 px-2 py-1 text-right font-mono border border-slate-300 rounded"
                     />
                     <div className="w-16 text-right font-mono tabular-nums font-semibold text-slate-900">
-                      ${(c.quantity * Number(c.medicine.unit_price)).toFixed(2)}
+                      {cur()}{(c.quantity * Number(c.medicine.unit_price)).toFixed(2)}
                     </div>
                     <button
                       type="button"
@@ -465,23 +466,23 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
           <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1 font-mono tabular-nums">
             <div className="flex justify-between text-slate-600">
               <span>Subtotal</span>
-              <span>${subtotal.toFixed(2)}</span>
+              <span>{cur()}{subtotal.toFixed(2)}</span>
             </div>
             {discNum > 0 && (
               <div className="flex justify-between text-amber-700">
                 <span>Discount</span>
-                <span>-${discNum.toFixed(2)}</span>
+                <span>-{cur()}{discNum.toFixed(2)}</span>
               </div>
             )}
             {taxRatePct > 0 && (
               <div className="flex justify-between text-slate-600">
                 <span>Tax ({taxRatePct}%)</span>
-                <span>${taxAmt.toFixed(2)}</span>
+                <span>{cur()}{taxAmt.toFixed(2)}</span>
               </div>
             )}
             <div className="flex justify-between text-sm font-bold text-slate-900 pt-1 border-t border-slate-200">
               <span>Payable at Cashier</span>
-              <span>${grandTotal.toFixed(2)}</span>
+              <span>{cur()}{grandTotal.toFixed(2)}</span>
             </div>
           </div>
 
@@ -537,7 +538,7 @@ export const WalkInSalePanel: React.FC<WalkInSalePanelProps> = ({ user, onNotify
                       {(s.items || []).map((it) => `${it.generic_name} × ${it.quantity}`).join(' · ')}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                      ${Number(s.total_amount).toFixed(2)}
+                      {cur()}{Number(s.total_amount).toFixed(2)}
                     </td>
                     <td className="py-3 px-4">
                       <div

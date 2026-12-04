@@ -2533,8 +2533,8 @@ async function ensureExtraPermissionsAndSeeds() {
 
   const defaultSettings: Array<[string, string]> = [
     ['clinic_name', 'Clinic360 Central Medical Center'],
-    ['currency_code', 'USD'],
-    ['currency_symbol', '$'],
+    ['currency_code', 'ETB'],
+    ['currency_symbol', 'Br'],
     ['timezone', 'Africa/Addis_Ababa'],
     ['expense_auto_post_limit', '100'],
   ];
@@ -2543,6 +2543,19 @@ async function ensureExtraPermissionsAndSeeds() {
     if (!exists) {
       await execute('INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [k, v]);
     }
+  }
+
+  // Birr became the default currency on 2026-12-04. Move installs still on the old
+  // USD seed once; a clinic that later picks another currency keeps it.
+  const etbDefaultApplied = await queryOne("SELECT setting_value FROM system_settings WHERE setting_key = 'currency_etb_default_applied'");
+  if (!etbDefaultApplied) {
+    const code = await queryOne<{ setting_value: string }>("SELECT setting_value FROM system_settings WHERE setting_key = 'currency_code'");
+    const sym = await queryOne<{ setting_value: string }>("SELECT setting_value FROM system_settings WHERE setting_key = 'currency_symbol'");
+    if (code?.setting_value === 'USD' && sym?.setting_value === '$') {
+      await execute("UPDATE system_settings SET setting_value = 'ETB' WHERE setting_key = 'currency_code'");
+      await execute("UPDATE system_settings SET setting_value = 'Br' WHERE setting_key = 'currency_symbol'");
+    }
+    await execute("INSERT INTO system_settings (setting_key, setting_value) VALUES ('currency_etb_default_applied', '1')");
   }
 
   const extraPerms: Array<[string, string, string]> = [

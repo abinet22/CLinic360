@@ -4,6 +4,7 @@ import { ApiError, apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type { CashierShift, Patient, QueueTicket, ServiceItem, UserContext, Visit } from '../types';
 
+import { cur } from '../lib/currency';
 interface DoctorOption {
   id: number;
   full_name: string;
@@ -665,7 +666,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
       });
       setHasOpenShift(true);
       setCollectPaymentNow(true);
-      onNotify('Cashier shift opened ($200.00 float). Ready to collect walk-in payments.', 'success');
+      onNotify(`Cashier shift opened (${cur()}200.00 float). Ready to collect walk-in payments.`, 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -910,7 +911,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                 {lastCreatedVisit.consultationInvoiceNumber ? (
                   <span>
                     Consultation Invoice: <strong className="font-mono">{lastCreatedVisit.consultationInvoiceNumber}</strong>{' '}
-                    (<span className="font-mono tabular-nums">${lastCreatedVisit.consultationFee.toFixed(2)}</span> ·{' '}
+                    (<span className="font-mono tabular-nums">{cur()}{lastCreatedVisit.consultationFee.toFixed(2)}</span> ·{' '}
                     <span className="capitalize">{(lastCreatedVisit.consultationInvoiceStatus || 'unpaid').replace('_', ' ')}</span>)
                     {lastCreatedVisit.receiptNumber && (
                       <span> · Receipt <strong className="font-mono text-teal-800">{lastCreatedVisit.receiptNumber}</strong></span>
@@ -1639,7 +1640,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                     checked={form.charge_registration_card}
                     onChange={(e) => setForm({ ...form, charge_registration_card: e.target.checked })}
                   />
-                  <span>Generate $15.00 registration card invoice</span>
+                  <span>Generate {cur()}15.00 registration card invoice</span>
                 </label>
                 {canCreateVisit && (
                   <label className="inline-flex items-center gap-2 font-medium text-teal-800">
@@ -1804,8 +1805,8 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                         {selectedDetail.invoices.map((inv) => (
                           <tr key={inv.id}>
                             <td className="py-2 px-3 font-mono">{inv.invoice_number}</td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(inv.total_amount).toFixed(2)}</td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(inv.paid_amount).toFixed(2)}</td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(inv.total_amount).toFixed(2)}</td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(inv.paid_amount).toFixed(2)}</td>
                             <td className="py-2 px-3 capitalize">{inv.status.replace('_', ' ')}</td>
                           </tr>
                         ))}
@@ -2319,16 +2320,16 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                     {consultServices.length > 0 ? (
                       consultServices.map((svc) => (
                         <option key={svc.code} value={svc.code}>
-                          {svc.code} — {svc.name} (${Number(svc.unit_price).toFixed(2)})
+                          {svc.code} — {svc.name} ({cur()}{Number(svc.unit_price).toFixed(2)})
                         </option>
                       ))
                     ) : (
                       <>
-                        <option value="CON-GEN">CON-GEN — General Medicine Consultation ($45.00)</option>
-                        <option value="CON-PED">CON-PED — Pediatrics Consultation ($55.00)</option>
-                        <option value="CON-GYN">CON-GYN — Gynecology Consultation ($65.00)</option>
-                        <option value="CON-DERM">CON-DERM — Dermatology Consultation ($60.00)</option>
-                        <option value="OPD-FU">OPD-FU — Follow-up Consultation ($25.00)</option>
+                        <option value="CON-GEN">CON-GEN — General Medicine Consultation ({cur()}45.00)</option>
+                        <option value="CON-PED">CON-PED — Pediatrics Consultation ({cur()}55.00)</option>
+                        <option value="CON-GYN">CON-GYN — Gynecology Consultation ({cur()}65.00)</option>
+                        <option value="CON-DERM">CON-DERM — Dermatology Consultation ({cur()}60.00)</option>
+                        <option value="OPD-FU">OPD-FU — Follow-up Consultation ({cur()}25.00)</option>
                       </>
                     )}
                   </select>
@@ -2363,7 +2364,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                     {visitPatient?.patient_type === 'exempt'
                       ? ' (Exempt patient — no charge)'
                       : selectedConsultService
-                        ? ` ($${Number(selectedConsultService.unit_price).toFixed(2)} · Cash-Before-Service)`
+                        ? ` (${cur()}${Number(selectedConsultService.unit_price).toFixed(2)} · Cash-Before-Service)`
                         : ' (Cash-Before-Service)'}
                   </span>
                 </label>
@@ -2392,7 +2393,7 @@ export const PatientsQueueView: React.FC<PatientsQueueViewProps> = ({
                             onClick={handleOpenQuickShift}
                             className="px-3 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded disabled:opacity-50"
                           >
-                            {openingShiftInline ? 'Opening...' : 'Open Shift ($200.00)'}
+                            {openingShiftInline ? 'Opening...' : `Open Shift (${cur()}200.00)`}
                           </button>
                         )}
                       </div>

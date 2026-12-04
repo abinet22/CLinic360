@@ -22,6 +22,7 @@ import { apiFetch } from '../lib/api';
 import { useRealtimeSync } from '../lib/useRealtimeSync';
 import type { UserContext } from '../types';
 
+import { cur } from '../lib/currency';
 interface FinancialSnapshot {
   totalInvoicedRevenue: number;
   collectedInvoiceRevenue: number;
@@ -96,7 +97,7 @@ interface DashboardViewProps {
 function fmtMoney(val: number): string {
   const n = Number(val || 0);
   const abs = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return n < 0 ? `-$${abs}` : `$${abs}`;
+  return n < 0 ? `-${cur()}${abs}` : `${cur()}${abs}`;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate }) => {

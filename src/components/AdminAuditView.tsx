@@ -172,8 +172,8 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({ user, initialTab
   // Clinic Settings
   const [settingsForm, setSettingsForm] = useState<ClinicSettings>({
     clinicName: 'Clinic360 Medical Center',
-    currencyCode: 'USD',
-    currencySymbol: '$',
+    currencyCode: 'ETB',
+    currencySymbol: 'Br',
     timezone: 'UTC',
     expenseAutoPostLimit: 500,
   });
@@ -942,7 +942,7 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({ user, initialTab
                         <td className="py-2.5 px-4 font-medium text-slate-900">{name}</td>
                         <td className="py-2.5 px-4 text-slate-600">{detail}</td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          {settingsForm.currencySymbol || '$'}
+                          {settingsForm.currencySymbol || 'Br'}
                           {price.toFixed(2)}
                         </td>
                         {canEditCatalog && (

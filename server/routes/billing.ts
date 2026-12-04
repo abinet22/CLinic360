@@ -16,6 +16,7 @@ import {
   hasInvoiceAccrualJE,
   postInvoiceAccrualJE,
   createNotification,
+  cur,
 } from './shared.ts';
 
 const router = createAsyncRouter();
@@ -213,7 +214,7 @@ router.post('/billing/shifts/close', requireAuth, requirePermission('billing.shi
   const variance = Number((counted - Number(shift.expected_cash)).toFixed(2));
   if (Math.abs(variance) > 0.01 && !notes?.trim()) {
     return res.status(400).json({
-      error: `Cash variance of $${variance.toFixed(2)} detected. Enter a variance explanation note before closing shift.`,
+      error: `Cash variance of ${cur()}${variance.toFixed(2)} detected. Enter a variance explanation note before closing shift.`,
     });
   }
 
@@ -251,7 +252,7 @@ router.post('/billing/shifts/close', requireAuth, requirePermission('billing.shi
     await createNotification({
       targetRole: 'ACC',
       title: 'Cashier Shift Variance',
-      message: `Shift #${shift.id} closed with variance $${variance.toFixed(2)}.`,
+      message: `Shift #${shift.id} closed with variance ${cur()}${variance.toFixed(2)}.`,
       severity: 'warning',
       entityType: 'cashier_shift',
       entityId: shift.id,

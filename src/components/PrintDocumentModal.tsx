@@ -10,6 +10,7 @@ import type {
   PharmacySaleItem,
 } from '../types';
 
+import { cur } from '../lib/currency';
 export type PrintDocRequest =
   | { type: 'lab'; orderId: number }
   | { type: 'imaging'; orderId: number }
@@ -397,7 +398,7 @@ export const PrintDocumentModal: React.FC<PrintDocumentModalProps> = ({ request,
   const clinicMeta: PharmacyPrintClinic | undefined =
     consultSummary?.clinic || pharmacyRx?.clinic || pharmacyReceipt?.clinic || ipdStatement?.clinic;
   const clinicTitle = clinicMeta?.name || 'Clinic360 Central Medical';
-  const currency = clinicMeta?.currencySymbol || '$';
+  const currency = clinicMeta?.currencySymbol || 'Br';
 
   const docTitle =
     request.type === 'lab'
@@ -1461,7 +1462,7 @@ export const PrintDocumentModal: React.FC<PrintDocumentModalProps> = ({ request,
                   {ipdStatement.admission.attending_doctor_name || ipdStatement.admission.doctor_name}
                 </div>
                 <div className="font-mono text-slate-500">
-                  Billed Days: {ipdStatement.admission.bed_days_billed ?? 0} · ${Number(ipdStatement.admission.daily_tariff || 0).toFixed(2)}/d
+                  Billed Days: {ipdStatement.admission.bed_days_billed ?? 0} · {cur()}{Number(ipdStatement.admission.daily_tariff || 0).toFixed(2)}/d
                 </div>
               </div>
               <div>
@@ -1593,8 +1594,8 @@ export const PrintDocumentModal: React.FC<PrintDocumentModalProps> = ({ request,
                       <td className="py-2 px-3 text-slate-700">
                         {inv.items?.map((it) => `${it.description} × ${it.quantity}`).join(', ') || inv.notes || 'Clinical charge'}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(inv.total_amount).toFixed(2)}</td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(inv.paid_amount).toFixed(2)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(inv.total_amount).toFixed(2)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(inv.paid_amount).toFixed(2)}</td>
                       <td className="py-2 px-3 capitalize">{inv.status.replace('_', ' ')}</td>
                     </tr>
                   ))}
@@ -1621,8 +1622,8 @@ export const PrintDocumentModal: React.FC<PrintDocumentModalProps> = ({ request,
                       <tr key={d.id}>
                         <td className="py-2 px-3 font-mono font-medium">{d.deposit_number}</td>
                         <td className="py-2 px-3 uppercase">{d.payment_method.replace('_', ' ')}</td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(d.amount).toFixed(2)}</td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">${Number(d.remaining_amount).toFixed(2)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(d.amount).toFixed(2)}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{cur()}{Number(d.remaining_amount).toFixed(2)}</td>
                         <td className="py-2 px-3 capitalize">{d.status}</td>
                       </tr>
                     ))}
@@ -1644,20 +1645,20 @@ export const PrintDocumentModal: React.FC<PrintDocumentModalProps> = ({ request,
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded font-mono tabular-nums">
                   <div>
                     <div className="text-slate-500">Total Billed</div>
-                    <div className="text-sm font-bold text-slate-900">${totalBilled.toFixed(2)}</div>
+                    <div className="text-sm font-bold text-slate-900">{cur()}{totalBilled.toFixed(2)}</div>
                   </div>
                   <div>
                     <div className="text-slate-500">Total Paid / Applied</div>
-                    <div className="text-sm font-bold text-emerald-700">${totalPaid.toFixed(2)}</div>
+                    <div className="text-sm font-bold text-emerald-700">{cur()}{totalPaid.toFixed(2)}</div>
                   </div>
                   <div>
                     <div className="text-slate-500">Deposit Credit Held</div>
-                    <div className="text-sm font-bold text-teal-800">${depositAvail.toFixed(2)}</div>
+                    <div className="text-sm font-bold text-teal-800">{cur()}{depositAvail.toFixed(2)}</div>
                   </div>
                   <div>
                     <div className="text-slate-500">Unpaid Balance</div>
                     <div className={`text-sm font-bold ${outstanding > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-                      ${outstanding.toFixed(2)}
+                      {cur()}{outstanding.toFixed(2)}
                     </div>
                   </div>
                 </div>

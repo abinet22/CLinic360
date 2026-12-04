@@ -1,6 +1,7 @@
 import React from 'react';
 import { RefreshCw } from 'lucide-react';
 
+import { cur } from '../../lib/currency';
 export interface RoleDashboardProps {
   onNavigate: (tab: string, subView?: string) => void;
 }
@@ -11,7 +12,7 @@ export function fmtMoney(val: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-  return n < 0 ? `-$${abs}` : `$${abs}`;
+  return n < 0 ? `-${cur()}${abs}` : `${cur()}${abs}`;
 }
 
 export function fmtShortTime(iso: string | null | undefined): string {

@@ -40,6 +40,7 @@ import type {
   UserContext,
 } from '../types';
 
+import { cur } from '../lib/currency';
 interface AccountingOverview {
   accounts: ChartAccount[];
   journals: JournalEntry[];
@@ -507,7 +508,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
           }),
         }
       );
-      onNotify(`Salary payment ${res.paymentNumber} ($${res.paid.toFixed(2)}) posted (${res.entryNumber}).`);
+      onNotify(`Salary payment ${res.paymentNumber} (${cur()}${res.paid.toFixed(2)}) posted (${res.entryNumber}).`);
       setPayItemModal(null);
       loadOverview();
     } catch (err) {
@@ -642,7 +643,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
           reference_no: expPayRef.trim() || undefined,
         }),
       });
-      onNotify(`Disbursed $${res.paid.toFixed(2)} via ${res.paymentNumber}.`);
+      onNotify(`Disbursed ${cur()}${res.paid.toFixed(2)} via ${res.paymentNumber}.`);
       setExpPayModal(null);
       loadOverview();
     } catch (err) {
@@ -837,7 +838,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
         method: 'POST',
         body: JSON.stringify({ amount: remaining, payment_method: 'bank_transfer' }),
       });
-      onNotify(`Paid $${res.paid.toFixed(2)} on ${bill.bill_number} (GL ${res.entryNumber}).`);
+      onNotify(`Paid ${cur()}${res.paid.toFixed(2)} on ${bill.bill_number} (GL ${res.entryNumber}).`);
       loadOverview();
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -864,7 +865,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
         method: 'POST',
         body: JSON.stringify({ amount: remaining }),
       });
-      onNotify(`Claim ${claim.claim_number} settled ($${res.settled.toFixed(2)}, GL ${res.entryNumber}).`);
+      onNotify(`Claim ${claim.claim_number} settled (${cur()}${res.settled.toFixed(2)}, GL ${res.entryNumber}).`);
       loadOverview();
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -1009,10 +1010,10 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         <td className="py-1.5 px-4 font-mono font-semibold text-slate-800">{row.code}</td>
                         <td className="py-1.5 px-4 text-slate-900">{row.name}</td>
                         <td className="py-1.5 px-4 uppercase font-mono text-slate-500">{row.account_type}</td>
-                        <td className="py-1.5 px-4 text-right font-mono tabular-nums">${row.debit_total.toFixed(2)}</td>
-                        <td className="py-1.5 px-4 text-right font-mono tabular-nums">${row.credit_total.toFixed(2)}</td>
+                        <td className="py-1.5 px-4 text-right font-mono tabular-nums">{cur()}{row.debit_total.toFixed(2)}</td>
+                        <td className="py-1.5 px-4 text-right font-mono tabular-nums">{cur()}{row.credit_total.toFixed(2)}</td>
                         <td className="py-1.5 px-4 text-right font-mono font-semibold tabular-nums">
-                          ${row.net_balance.toFixed(2)}
+                          {cur()}{row.net_balance.toFixed(2)}
                         </td>
                       </tr>
                     ))}
@@ -1020,9 +1021,9 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       <td colSpan={3} className="py-2 px-4 text-slate-900">
                         Totals
                       </td>
-                      <td className="py-2 px-4 text-right font-mono tabular-nums">${totalTbDebit.toFixed(2)}</td>
-                      <td className="py-2 px-4 text-right font-mono tabular-nums">${totalTbCredit.toFixed(2)}</td>
-                      <td className="py-2 px-4 text-right font-mono tabular-nums text-emerald-700">$0.00 diff</td>
+                      <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{totalTbDebit.toFixed(2)}</td>
+                      <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{totalTbCredit.toFixed(2)}</td>
+                      <td className="py-2 px-4 text-right font-mono tabular-nums text-emerald-700">{cur()}0.00 diff</td>
                     </tr>
                   </tbody>
                 </table>
@@ -1043,12 +1044,12 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                           <span className="font-mono text-slate-500 mr-2">{r.code}</span>
                           {r.name}
                         </span>
-                        <span className="font-mono tabular-nums font-medium">${r.net_balance.toFixed(2)}</span>
+                        <span className="font-mono tabular-nums font-medium">{cur()}{r.net_balance.toFixed(2)}</span>
                       </div>
                     ))}
                     <div className="flex justify-between pt-1.5 font-semibold text-slate-900">
                       <span>Total Revenue</span>
-                      <span className="font-mono tabular-nums">${overview.incomeStatement.totalRevenue.toFixed(2)}</span>
+                      <span className="font-mono tabular-nums">{cur()}{overview.incomeStatement.totalRevenue.toFixed(2)}</span>
                     </div>
                   </div>
                   <div>
@@ -1059,12 +1060,12 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                           <span className="font-mono text-slate-500 mr-2">{ex.code}</span>
                           {ex.name}
                         </span>
-                        <span className="font-mono tabular-nums font-medium">${ex.net_balance.toFixed(2)}</span>
+                        <span className="font-mono tabular-nums font-medium">{cur()}{ex.net_balance.toFixed(2)}</span>
                       </div>
                     ))}
                     <div className="flex justify-between pt-1.5 font-semibold text-slate-900">
                       <span>Total Expenses</span>
-                      <span className="font-mono tabular-nums">${overview.incomeStatement.totalExpenses.toFixed(2)}</span>
+                      <span className="font-mono tabular-nums">{cur()}{overview.incomeStatement.totalExpenses.toFixed(2)}</span>
                     </div>
                   </div>
                   <div className="pt-2.5 border-t border-slate-200 flex justify-between items-baseline">
@@ -1074,7 +1075,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         overview.incomeStatement.netIncome >= 0 ? 'text-emerald-700' : 'text-red-700'
                       }`}
                     >
-                      ${overview.incomeStatement.netIncome.toFixed(2)}
+                      {cur()}{overview.incomeStatement.netIncome.toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -1101,12 +1102,12 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             <span className="font-mono text-slate-500 mr-2">{a.code}</span>
                             {a.name}
                           </span>
-                          <span className="font-mono tabular-nums">${a.net_balance.toFixed(2)}</span>
+                          <span className="font-mono tabular-nums">{cur()}{a.net_balance.toFixed(2)}</span>
                         </div>
                       ))}
                       <div className="flex justify-between pt-1.5 font-semibold text-slate-900">
                         <span>Total Assets</span>
-                        <span className="font-mono tabular-nums">${overview.balanceSheet.totalAssets.toFixed(2)}</span>
+                        <span className="font-mono tabular-nums">{cur()}{overview.balanceSheet.totalAssets.toFixed(2)}</span>
                       </div>
                     </div>
                     <div>
@@ -1117,12 +1118,12 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             <span className="font-mono text-slate-500 mr-2">{l.code}</span>
                             {l.name}
                           </span>
-                          <span className="font-mono tabular-nums">${l.net_balance.toFixed(2)}</span>
+                          <span className="font-mono tabular-nums">{cur()}{l.net_balance.toFixed(2)}</span>
                         </div>
                       ))}
                       <div className="flex justify-between pt-1.5 font-semibold text-slate-900">
                         <span>Total Liabilities</span>
-                        <span className="font-mono tabular-nums">${overview.balanceSheet.totalLiabilities.toFixed(2)}</span>
+                        <span className="font-mono tabular-nums">{cur()}{overview.balanceSheet.totalLiabilities.toFixed(2)}</span>
                       </div>
                     </div>
                     <div>
@@ -1133,17 +1134,17 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             <span className="font-mono text-slate-500 mr-2">{eq.code}</span>
                             {eq.name}
                           </span>
-                          <span className="font-mono tabular-nums">${eq.net_balance.toFixed(2)}</span>
+                          <span className="font-mono tabular-nums">{cur()}{eq.net_balance.toFixed(2)}</span>
                         </div>
                       ))}
                       <div className="flex justify-between py-1 border-b border-slate-100">
                         <span>Current Period Net Income</span>
-                        <span className="font-mono tabular-nums">${overview.balanceSheet.currentNetIncome.toFixed(2)}</span>
+                        <span className="font-mono tabular-nums">{cur()}{overview.balanceSheet.currentNetIncome.toFixed(2)}</span>
                       </div>
                       <div className="flex justify-between pt-2 border-t border-slate-200 font-semibold text-slate-900">
                         <span>Total Liabilities &amp; Equity</span>
                         <span className="font-mono tabular-nums text-teal-800">
-                          ${overview.balanceSheet.totalLiabilitiesAndEquity.toFixed(2)}
+                          {cur()}{overview.balanceSheet.totalLiabilitiesAndEquity.toFixed(2)}
                         </span>
                       </div>
                     </div>
@@ -1273,8 +1274,8 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                     <div>
                       <div className="font-mono font-semibold text-teal-800">{s.pay_month}</div>
                       <div className="text-slate-600">
-                        {s.total_employees} staff · OT ${Number(s.total_overtime_amount).toFixed(2)} · Earn $
-                        {Number(s.total_extra_earnings).toFixed(2)} · Ded ${Number(s.total_extra_deductions).toFixed(2)}
+                        {s.total_employees} staff · OT {cur()}{Number(s.total_overtime_amount).toFixed(2)} · Earn $
+                        {Number(s.total_extra_earnings).toFixed(2)} · Ded {cur()}{Number(s.total_extra_deductions).toFixed(2)}
                       </div>
                     </div>
                     <span className="font-mono uppercase text-[11px] font-semibold text-slate-700">{s.status}</span>
@@ -1328,7 +1329,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                     <span className="ml-2 font-mono uppercase text-[11px] font-semibold text-slate-700">{run.status}</span>
                     <span className="mx-2 text-slate-300">·</span>
                     <span className="font-mono tabular-nums">
-                      Gross ${Number(run.total_gross).toFixed(2)} · Ded ${Number(run.total_deductions).toFixed(2)} · Net $
+                      Gross {cur()}{Number(run.total_gross).toFixed(2)} · Ded {cur()}{Number(run.total_deductions).toFixed(2)} · Net $
                       {Number(run.total_net).toFixed(2)}
                     </span>
                   </div>
@@ -1411,15 +1412,15 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             <span className="font-medium text-slate-900">{it.staff_name}</span>
                             <span className="ml-1.5 font-mono text-slate-400">{it.role_code}</span>
                           </td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.base_salary).toFixed(2)}</td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.allowances).toFixed(2)}</td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.overtime_pay || 0).toFixed(2)}</td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.bonus_earnings || 0).toFixed(2)}</td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums">${Number(it.tax_deduction).toFixed(2)}</td>
-                          <td className="py-2 px-4 text-right font-mono font-semibold tabular-nums">${Number(it.net_pay).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.base_salary).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.allowances).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.overtime_pay || 0).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.bonus_earnings || 0).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums">{cur()}{Number(it.tax_deduction).toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right font-mono font-semibold tabular-nums">{cur()}{Number(it.net_pay).toFixed(2)}</td>
                           <td className="py-2 px-4 text-right font-mono tabular-nums">
                             <span className={it.payment_status === 'paid' ? 'text-emerald-700 font-semibold' : 'text-slate-600'}>
-                              ${Number(it.paid_amount || 0).toFixed(2)}
+                              {cur()}{Number(it.paid_amount || 0).toFixed(2)}
                             </span>
                           </td>
                           <td className="py-2 px-4 text-right whitespace-nowrap">
@@ -1649,7 +1650,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                     type="submit"
                     className="px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-md font-medium whitespace-nowrap"
                   >
-                    Register GRV (${(Number(grvQty || 0) * Number(grvCost || 0)).toFixed(2)})
+                    Register GRV ({cur()}{(Number(grvQty || 0) * Number(grvCost || 0)).toFixed(2)})
                   </button>
                 </div>
               </form>
@@ -1690,7 +1691,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       </td>
                       <td className="py-2.5 px-4 text-slate-600 max-w-xs">{g.items_summary || '—'}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${Number(g.total_cost).toFixed(2)}
+                        {cur()}{Number(g.total_cost).toFixed(2)}
                       </td>
                       <td className="py-2.5 px-4 font-mono">
                         <span
@@ -1769,7 +1770,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
               <div className="flex flex-wrap items-center justify-between gap-2 mb-4 pb-2 border-b border-slate-100">
                 <h2 className="font-display text-sm font-semibold text-slate-900">Record Expense Voucher</h2>
                 <span className="text-xs font-mono text-slate-500">
-                  Auto-Post Limit: ${Number(overview.expenseAutoPostLimit || 0).toFixed(2)}
+                  Auto-Post Limit: {cur()}{Number(overview.expenseAutoPostLimit || 0).toFixed(2)}
                 </span>
               </div>
               <form onSubmit={handleCreateExpense} className="space-y-3 text-xs">
@@ -1851,7 +1852,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       <option value="">Default Account</option>
                       {cashBankAccounts.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.account_name} (${Number(c.current_balance).toFixed(2)})
+                          {c.account_name} ({cur()}{Number(c.current_balance).toFixed(2)})
                         </option>
                       ))}
                     </select>
@@ -1934,8 +1935,8 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                           {ev.account_code} · {ev.account_name}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                          <div className="font-semibold text-slate-900">${Number(ev.amount).toFixed(2)}</div>
-                          <div className="text-[11px] text-slate-500">Paid: ${paid.toFixed(2)}</div>
+                          <div className="font-semibold text-slate-900">{cur()}{Number(ev.amount).toFixed(2)}</div>
+                          <div className="text-[11px] text-slate-500">Paid: {cur()}{paid.toFixed(2)}</div>
                         </td>
                         <td className="py-2.5 px-4 font-mono capitalize font-semibold">
                           <span
@@ -1984,7 +1985,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                                 }}
                                 className="px-2.5 py-1 text-white bg-teal-700 hover:bg-teal-800 rounded font-medium"
                               >
-                                Disburse (${rem.toFixed(2)})
+                                Disburse ({cur()}{rem.toFixed(2)})
                               </button>
                             )}
                             <button
@@ -2072,12 +2073,12 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         <option value="">Standalone / Unlinked Payment</option>
                         {openBills.map((b) => (
                           <option key={`sb-${b.id}`} value={`supplier_bill:${b.id}`}>
-                            AP {b.bill_number} · {b.supplier_name} (Due ${(Number(b.total_amount) - Number(b.paid_amount)).toFixed(2)})
+                            AP {b.bill_number} · {b.supplier_name} (Due {cur()}{(Number(b.total_amount) - Number(b.paid_amount)).toFixed(2)})
                           </option>
                         ))}
                         {payableExpenses.map((ev) => (
                           <option key={`ev-${ev.id}`} value={`expense:${ev.id}`}>
-                            EXP {ev.voucher_number} · {ev.payee_name} (Due ${(Number(ev.amount) - Number(ev.paid_amount || 0)).toFixed(2)})
+                            EXP {ev.voucher_number} · {ev.payee_name} (Due {cur()}{(Number(ev.amount) - Number(ev.paid_amount || 0)).toFixed(2)})
                           </option>
                         ))}
                       </select>
@@ -2126,7 +2127,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       >
                         {cashBankAccounts.map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.account_name} (${Number(c.current_balance).toFixed(2)})
+                            {c.account_name} ({cur()}{Number(c.current_balance).toFixed(2)})
                           </option>
                         ))}
                       </select>
@@ -2236,7 +2237,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             {fp.journal_entry_number || '—'} {fp.reference_no ? `· ${fp.reference_no}` : ''}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                            ${Number(fp.amount).toFixed(2)}
+                            {cur()}{Number(fp.amount).toFixed(2)}
                           </td>
                           <td className="py-2.5 px-4 text-right">
                             <button
@@ -2306,7 +2307,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       >
                         {cashBankAccounts.map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.account_name} (${Number(c.current_balance).toFixed(2)})
+                            {c.account_name} ({cur()}{Number(c.current_balance).toFixed(2)})
                           </option>
                         ))}
                       </select>
@@ -2407,7 +2408,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             {fr.journal_entry_number || '—'} {fr.reference_no ? `· ${fr.reference_no}` : ''}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700">
-                            ${Number(fr.amount).toFixed(2)}
+                            {cur()}{Number(fr.amount).toFixed(2)}
                           </td>
                           <td className="py-2.5 px-4 text-right">
                             <button
@@ -2462,7 +2463,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                 <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
                   <span className="text-xs text-slate-500">Current Balance</span>
                   <span className="font-mono text-lg font-semibold text-slate-900 tabular-nums">
-                    ${Number(acc.current_balance).toFixed(2)}
+                    {cur()}{Number(acc.current_balance).toFixed(2)}
                   </span>
                 </div>
               </div>
@@ -2575,7 +2576,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         {t.journal_entry_number || '—'} {t.reference_no ? `· ${t.reference_no}` : ''}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${Number(t.amount).toFixed(2)}
+                        {cur()}{Number(t.amount).toFixed(2)}
                       </td>
                     </tr>
                   ))}
@@ -2652,7 +2653,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       </div>
                       <div className="flex items-center gap-3 font-mono tabular-nums text-slate-600">
                         <span>
-                          Dr ${Number(je.total_debit).toFixed(2)} / Cr ${Number(je.total_credit).toFixed(2)}
+                          Dr {cur()}{Number(je.total_debit).toFixed(2)} / Cr {cur()}{Number(je.total_credit).toFixed(2)}
                         </span>
                         {canReverseThis && (
                           <button
@@ -2685,10 +2686,10 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                             </td>
                             <td className="py-1.5 px-3 text-slate-500">{ln.memo || '—'}</td>
                             <td className="py-1.5 px-3 text-right font-mono tabular-nums">
-                              {Number(ln.debit) > 0 ? `$${Number(ln.debit).toFixed(2)}` : '—'}
+                              {Number(ln.debit) > 0 ? `${cur()}${Number(ln.debit).toFixed(2)}` : '—'}
                             </td>
                             <td className="py-1.5 px-3 text-right font-mono tabular-nums">
-                              {Number(ln.credit) > 0 ? `$${Number(ln.credit).toFixed(2)}` : '—'}
+                              {Number(ln.credit) > 0 ? `${cur()}${Number(ln.credit).toFixed(2)}` : '—'}
                             </td>
                           </tr>
                         ))}
@@ -2728,7 +2729,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         {inv.first_name} {inv.last_name} ({inv.mrn})
                       </td>
                       <td className="py-2.5 px-4">{inv.payer_name || inv.payer_type}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(inv.total_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(inv.total_amount).toFixed(2)}</td>
                       <td className="py-2.5 px-4 text-right">
                         {canManage && (
                           <button
@@ -2775,8 +2776,8 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                       <td className="py-2.5 px-4 font-mono">
                         {clm.age_days ?? 0}d ({clm.age_bucket})
                       </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(clm.billed_amount).toFixed(2)}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(clm.settled_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(clm.billed_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(clm.settled_amount).toFixed(2)}</td>
                       <td className="py-2.5 px-4 capitalize font-medium">{clm.status}</td>
                       <td className="py-2.5 px-4 text-right">
                         {canManage && clm.status !== 'settled' && (
@@ -2822,8 +2823,8 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                         {b.grn_number || 'Direct'} {b.invoice_ref ? `· ${b.invoice_ref}` : ''}
                       </td>
                       <td className="py-2.5 px-4 font-mono">{b.due_date}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(b.total_amount).toFixed(2)}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(b.paid_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(b.total_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(b.paid_amount).toFixed(2)}</td>
                       <td className="py-2.5 px-4 capitalize font-medium">{b.status}</td>
                       <td className="py-2.5 px-4 text-right">
                         {canManage && b.status !== 'paid' && (
@@ -3253,7 +3254,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                 >
                   {cashBankAccounts.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.account_name} (${Number(c.current_balance).toFixed(2)})
+                      {c.account_name} ({cur()}{Number(c.current_balance).toFixed(2)})
                     </option>
                   ))}
                 </select>
@@ -3358,7 +3359,7 @@ export const AccountingReportsView: React.FC<Props> = ({ user, onNotify }) => {
                 >
                   {cashBankAccounts.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.account_name} (${Number(c.current_balance).toFixed(2)})
+                      {c.account_name} ({cur()}{Number(c.current_balance).toFixed(2)})
                     </option>
                   ))}
                 </select>

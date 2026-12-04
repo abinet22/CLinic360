@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Download, Printer, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 
+import { cur } from '../../lib/currency';
 interface PharmacyReportsPanelProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -355,31 +356,31 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
         <div className="p-4">
           <div className="text-xs text-slate-500">Gross Sales</div>
           <div className="font-display text-xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
-            ${Number(s?.grossSales ?? 0).toFixed(2)}
+            {cur()}{Number(s?.grossSales ?? 0).toFixed(2)}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-slate-500">Approved Refunds</div>
           <div className="font-display text-xl font-bold text-red-700 mt-1 font-mono tabular-nums">
-            -${Number(s?.refunds ?? 0).toFixed(2)}
+            -{cur()}{Number(s?.refunds ?? 0).toFixed(2)}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-slate-500">Net Revenue</div>
           <div className="font-display text-xl font-bold text-teal-800 mt-1 font-mono tabular-nums">
-            ${Number(s?.netRevenue ?? 0).toFixed(2)}
+            {cur()}{Number(s?.netRevenue ?? 0).toFixed(2)}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-slate-500">COGS (Dispensed)</div>
           <div className="font-display text-xl font-bold text-slate-700 mt-1 font-mono tabular-nums">
-            ${Number(s?.totalCogs ?? 0).toFixed(2)}
+            {cur()}{Number(s?.totalCogs ?? 0).toFixed(2)}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-slate-500">Gross Profit</div>
           <div className="font-display text-xl font-bold text-emerald-700 mt-1 font-mono tabular-nums">
-            ${Number(s?.grossProfit ?? 0).toFixed(2)}
+            {cur()}{Number(s?.grossProfit ?? 0).toFixed(2)}
           </div>
         </div>
       </div>
@@ -439,7 +440,7 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                       </td>
                       <td className="py-2.5 px-4 capitalize">{row.dispense_status.replace('_', ' ')}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${Number(row.total_amount).toFixed(2)}
+                        {cur()}{Number(row.total_amount).toFixed(2)}
                       </td>
                     </tr>
                   ))}
@@ -467,10 +468,10 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                       <td className="py-2.5 px-4 font-medium text-slate-900">{m.medicine_name || m.generic_name}</td>
                       <td className="py-2.5 px-4 text-slate-600">{m.category}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">{m.net_units_sold}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(m.gross_revenue).toFixed(2)}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">${Number(m.total_cogs).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(m.gross_revenue).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">{cur()}{Number(m.total_cogs).toFixed(2)}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700">
-                        ${Number(m.gross_profit).toFixed(2)}
+                        {cur()}{Number(m.gross_profit).toFixed(2)}
                       </td>
                     </tr>
                   ))}
@@ -535,7 +536,7 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                       <td className="py-2.5 px-4 capitalize">{w.payment_status.replace('_', ' ')}</td>
                       <td className="py-2.5 px-4 capitalize">{w.dispense_status.replace('_', ' ')}</td>
                       <td className="py-2.5 px-4 font-mono text-slate-600">{w.receipt_number || '—'}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">${Number(w.total_amount).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">{cur()}{Number(w.total_amount).toFixed(2)}</td>
                       <td className="py-2.5 px-4 font-mono text-slate-500">{w.created_at.slice(0, 16)}</td>
                     </tr>
                   ))}
@@ -605,7 +606,7 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                         {l.stock_qty}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500">{l.reorder_level}</td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">${Number(l.unit_price).toFixed(2)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{cur()}{Number(l.unit_price).toFixed(2)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -635,7 +636,7 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                       <td className="py-2.5 px-4 font-mono font-semibold text-red-700">{b.expiry_date}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">{b.qty_on_hand}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        ${(Number(b.qty_on_hand) * Number(b.unit_cost)).toFixed(2)}
+                        {cur()}{(Number(b.qty_on_hand) * Number(b.unit_cost)).toFixed(2)}
                       </td>
                     </tr>
                   ))}
@@ -666,7 +667,7 @@ export const PharmacyReportsPanel: React.FC<PharmacyReportsPanelProps> = ({ onNo
                       <td className="py-2.5 px-4">{rt.approved_by_name || '—'}</td>
                       <td className="py-2.5 px-4 capitalize font-medium">{rt.status.replace('_', ' ')}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                        ${Number(rt.total_refund_amount).toFixed(2)}
+                        {cur()}{Number(rt.total_refund_amount).toFixed(2)}
                       </td>
                     </tr>
                   ))}

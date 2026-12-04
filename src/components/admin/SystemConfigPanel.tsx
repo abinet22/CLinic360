@@ -51,8 +51,8 @@ export const SystemConfigPanel: React.FC<SystemConfigPanelProps> = ({
   });
 
   const [billing, setBilling] = useState({
-    currencyCode: settings.currencyCode || 'USD',
-    currencySymbol: settings.currencySymbol || '$',
+    currencyCode: settings.currencyCode || 'ETB',
+    currencySymbol: settings.currencySymbol || 'Br',
     expenseAutoPostLimit: settings.expenseAutoPostLimit ?? 500,
     defaultTaxRatePct: settings.billing?.defaultTaxRatePct ?? 0,
     cashierMaxDiscountPct: settings.billing?.cashierMaxDiscountPct ?? 10,
@@ -120,8 +120,8 @@ export const SystemConfigPanel: React.FC<SystemConfigPanelProps> = ({
       spo2Min: settings.clinical?.vitalReferenceRanges?.spo2Min ?? 95,
     });
     setBilling({
-      currencyCode: settings.currencyCode || 'USD',
-      currencySymbol: settings.currencySymbol || '$',
+      currencyCode: settings.currencyCode || 'ETB',
+      currencySymbol: settings.currencySymbol || 'Br',
       expenseAutoPostLimit: settings.expenseAutoPostLimit ?? 500,
       defaultTaxRatePct: settings.billing?.defaultTaxRatePct ?? 0,
       cashierMaxDiscountPct: settings.billing?.cashierMaxDiscountPct ?? 10,

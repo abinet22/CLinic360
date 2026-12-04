@@ -3,6 +3,7 @@ import { Calendar, CreditCard, Search, User, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { UserContext } from '../types';
 
+import { cur } from '../lib/currency';
 export interface SearchPatientResult {
   id: number;
   mrn: string;
@@ -459,7 +460,7 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({ user, onSelect
                           </div>
                           <div className="text-right shrink-0">
                             <div className="text-xs font-mono font-semibold text-slate-900 tabular-nums">
-                              ${inv.total_amount.toFixed(2)}
+                              {cur()}{inv.total_amount.toFixed(2)}
                             </div>
                             <div className={`text-[11px] font-medium capitalize ${statusColor}`}>
                               {inv.status.replace('_', ' ')}
