@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local SQLite database (created on first run; never commit patient data)
+clinic360.db
+clinic360.db-*
+*.sqlite
+*.sqlite-*
