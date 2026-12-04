@@ -32,6 +32,7 @@ import type {
 import { UserManagementPanel } from './admin/UserManagementPanel';
 import { ClinicConfigPanel } from './admin/ClinicConfigPanel';
 import { SystemConfigPanel } from './admin/SystemConfigPanel';
+import { DepositRulesPanel } from './admin/DepositRulesPanel';
 
 export type AdminTab =
   | 'audit'
@@ -599,6 +600,10 @@ export const AdminAuditView: React.FC<AdminAuditViewProps> = ({ user, initialTab
           onSettingsSaved={setSettingsForm}
           onNotify={onNotify}
         />
+      )}
+
+      {tab === 'billing_config' && canConfig && (
+        <DepositRulesPanel canManage={canConfig} currency={settingsForm.currencyCode || 'ETB'} onNotify={onNotify} />
       )}
 
       {tab === 'audit' && canAudit && (

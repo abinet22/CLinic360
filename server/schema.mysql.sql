@@ -529,6 +529,7 @@ CREATE TABLE IF NOT EXISTS admissions (
   deposit_required DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   estimate_note VARCHAR(255) NULL,
   estimate_set_by INT NULL,
+  deposit_rule_id INT NULL,
   deposit_waiver_reason VARCHAR(255) NULL,
   bill_status VARCHAR(20) NOT NULL DEFAULT 'open',
   bill_submitted_by INT NULL,
@@ -729,6 +730,19 @@ CREATE TABLE IF NOT EXISTS stock_adjustments (
   decision_note VARCHAR(255) NULL,
   journal_entry_id INT NULL,
   count_id INT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ipd_deposit_rules (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(140) NOT NULL,
+  rule_type VARCHAR(10) NOT NULL DEFAULT 'percent',
+  value DECIMAL(12,2) NOT NULL,
+  description VARCHAR(255) NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_by INT NULL,
+  updated_by INT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS stock_counts (

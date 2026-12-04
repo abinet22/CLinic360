@@ -11100,8 +11100,10 @@ async function buildAdmissionBill(admissionId: number) {
   const adm = await queryOne<Record<string, unknown>>(
     `SELECT a.*, p.mrn, p.first_name, p.last_name, p.patient_type, p.payer_name,
             w.name AS ward_name, w.daily_tariff, b.bed_number, b.room_number,
-            us.full_name AS bill_submitted_by_name, uf.full_name AS bill_finalized_by_name, ur.full_name AS bill_refunded_by_name
+            us.full_name AS bill_submitted_by_name, uf.full_name AS bill_finalized_by_name, ur.full_name AS bill_refunded_by_name,
+            dr.name AS deposit_rule_name
      FROM admissions a
+     LEFT JOIN ipd_deposit_rules dr ON dr.id = a.deposit_rule_id
      INNER JOIN patients p ON p.id = a.patient_id
      INNER JOIN wards w ON w.id = a.ward_id
      LEFT JOIN beds b ON b.id = a.bed_id
@@ -11193,6 +11195,81 @@ async function buildAdmissionBill(admissionId: number) {
   };
 }
 
+interface DepositRule {
+  id: number;
+  name: string;
+  rule_type: 'percent' | 'fixed';
+  value: number;
+  description: string | null;
+  active: number;
+}
+
+function depositFromRule(rule: DepositRule, estimate: number): number {
+  const v = Number(rule.value || 0);
+  const amt = rule.rule_type === 'percent' ? (estimate * v) / 100 : v;
+  return Number(amt.toFixed(2));
+}
+
+function cleanDepositRule(body: Record<string, unknown>): { ok: true; name: string; ruleType: 'percent' | 'fixed'; value: number; description: string | null; active: number } | { ok: false; error: string } {
+  const name = String(body.name || '').trim();
+  const ruleType = String(body.rule_type || '');
+  const value = Number(body.value);
+  if (name.length < 2) return { ok: false, error: 'Give the procedure or admission type a name.' };
+  if (ruleType !== 'percent' && ruleType !== 'fixed') return { ok: false, error: 'Rule type must be percent or fixed.' };
+  if (!Number.isFinite(value) || value <= 0) return { ok: false, error: 'The rule value must be greater than zero.' };
+  if (ruleType === 'percent' && value > 100) return { ok: false, error: 'A percentage cannot be more than 100.' };
+  return {
+    ok: true,
+    name: name.slice(0, 140),
+    ruleType,
+    value: Number(value.toFixed(2)),
+    description: body.description ? String(body.description).trim().slice(0, 250) : null,
+    active: body.active === false || body.active === 0 ? 0 : 1,
+  };
+}
+
+router.get(
+  '/ipd/deposit-rules',
+  requireAuth,
+  requirePermission('ipd.admission.read', 'billing.deposit.create', 'admin.config.manage', 'admin.user.manage'),
+  async (req: AuthRequest, res: Response) => {
+    const all = req.query.all === '1';
+    const rules = await query(`SELECT * FROM ipd_deposit_rules ${all ? '' : 'WHERE active = 1'} ORDER BY active DESC, name ASC`);
+    res.json({ rules });
+  }
+);
+
+router.post('/admin/deposit-rules', requireAuth, requirePermission('admin.config.manage', 'admin.user.manage'), async (req: AuthRequest, res: Response) => {
+  const c = cleanDepositRule(req.body || {});
+  if (!c.ok) return res.status(400).json({ error: c.error });
+  const ins = await execute(
+    'INSERT INTO ipd_deposit_rules (name, rule_type, value, description, active, created_by, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [c.name, c.ruleType, c.value, c.description, c.active, req.user!.id, req.user!.id]
+  );
+  await writeAuditLog({ user: req.user, action: 'admin.deposit_rule.create', entityType: 'ipd_deposit_rule', entityId: ins.insertId, after: c, req });
+  res.status(201).json({ id: ins.insertId });
+});
+
+router.put('/admin/deposit-rules/:id', requireAuth, requirePermission('admin.config.manage', 'admin.user.manage'), async (req: AuthRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const before = await queryOne('SELECT * FROM ipd_deposit_rules WHERE id = ?', [id]);
+  if (!before) return res.status(404).json({ error: 'Deposit rule not found.' });
+  const c = cleanDepositRule(req.body || {});
+  if (!c.ok) return res.status(400).json({ error: c.error });
+  await execute('UPDATE ipd_deposit_rules SET name = ?, rule_type = ?, value = ?, description = ?, active = ?, updated_by = ?, updated_at = ? WHERE id = ?', [
+    c.name,
+    c.ruleType,
+    c.value,
+    c.description,
+    c.active,
+    req.user!.id,
+    nowSql(),
+    id,
+  ]);
+  await writeAuditLog({ user: req.user, action: 'admin.deposit_rule.update', entityType: 'ipd_deposit_rule', entityId: id, before, after: c, req });
+  res.json({ ok: true });
+});
+
 router.get('/ipd/admissions/:id/bill', requireAuth, requirePermission('ipd.admission.read', 'billing.invoice.read'), async (req: AuthRequest, res: Response) => {
   const bill = await buildAdmissionBill(Number(req.params.id));
   if (!bill) return res.status(404).json({ error: 'Admission not found.' });
@@ -11206,11 +11283,20 @@ router.patch(
   async (req: AuthRequest, res: Response) => {
     const admId = Number(req.params.id);
     const estimate = Number(req.body?.estimated_total);
-    const required = req.body?.deposit_required === undefined || req.body?.deposit_required === '' ? NaN : Number(req.body.deposit_required);
+    const required = req.body?.deposit_required === undefined || req.body?.deposit_required === '' || req.body?.deposit_required === null ? NaN : Number(req.body.deposit_required);
     const note = String(req.body?.note || '').trim();
     if (!Number.isFinite(estimate) || estimate <= 0) return res.status(400).json({ error: 'A positive estimated total is required.' });
-    if (!Number.isFinite(required)) return res.status(400).json({ error: 'Enter the deposit amount the patient must pay.' });
-    const deposit = required;
+    let ruleId: number | null = null;
+    let ruleDeposit = NaN;
+    if (req.body?.deposit_rule_id) {
+      const rule = await queryOne<DepositRule>('SELECT * FROM ipd_deposit_rules WHERE id = ? AND active = 1', [Number(req.body.deposit_rule_id)]);
+      if (!rule) return res.status(400).json({ error: 'That deposit rule does not exist or is inactive.' });
+      ruleId = rule.id;
+      ruleDeposit = depositFromRule(rule, estimate);
+    }
+    // Staff may edit the amount the rule suggests; without a rule they must type it.
+    const deposit = Number.isFinite(required) ? required : ruleDeposit;
+    if (!Number.isFinite(deposit)) return res.status(400).json({ error: 'Choose a deposit rule or enter the deposit amount the patient must pay.' });
     if (deposit < 0 || deposit > estimate) return res.status(400).json({ error: 'The deposit must be between 0 and the estimated total.' });
     const adm = await queryOne<{ id: number; patient_id: number; status: string; bill_status: string; estimated_total: number }>(
       'SELECT id, patient_id, status, bill_status, estimated_total FROM admissions WHERE id = ?',
@@ -11220,11 +11306,12 @@ router.patch(
     if (adm.status === 'discharged' || (adm.bill_status || 'open') !== 'open') {
       return res.status(409).json({ error: 'The estimate cannot change after the discharge bill is submitted.' });
     }
-    await execute('UPDATE admissions SET estimated_total = ?, deposit_required = ?, estimate_note = ?, estimate_set_by = ? WHERE id = ?', [
+    await execute('UPDATE admissions SET estimated_total = ?, deposit_required = ?, estimate_note = ?, estimate_set_by = ?, deposit_rule_id = ? WHERE id = ?', [
       Number(estimate.toFixed(2)),
       Number(deposit.toFixed(2)),
       note || null,
       req.user!.id,
+      ruleId,
       admId,
     ]);
     await createNotification({
@@ -11242,7 +11329,7 @@ router.patch(
       entityId: admId,
       patientId: adm.patient_id,
       before: { estimated_total: adm.estimated_total },
-      after: { estimated_total: estimate, deposit_required: deposit, note },
+      after: { estimated_total: estimate, deposit_required: deposit, note, deposit_rule_id: ruleId, rule_suggested: Number.isFinite(ruleDeposit) ? ruleDeposit : null },
       req,
     });
     res.json({ ok: true, estimated_total: Number(estimate.toFixed(2)), deposit_required: Number(deposit.toFixed(2)) });

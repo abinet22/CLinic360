@@ -54,6 +54,7 @@ interface BillResponse {
     last_name: string;
     mrn: string;
     estimate_note: string | null;
+    deposit_rule_id: number | null;
     deposit_waiver_reason: string | null;
     bill_submitted_by: number | null;
     bill_submitted_by_name: string | null;
@@ -63,6 +64,13 @@ interface BillResponse {
   invoices: BillInvoice[];
   deposits: BillDeposit[];
   totals: BillTotals;
+}
+
+interface DepositRule {
+  id: number;
+  name: string;
+  rule_type: 'percent' | 'fixed';
+  value: number;
 }
 
 interface WardItem {
@@ -103,6 +111,8 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
   const [estimate, setEstimate] = useState('');
   const [depositRequired, setDepositRequired] = useState('');
   const [estimateNote, setEstimateNote] = useState('');
+  const [rules, setRules] = useState<DepositRule[]>([]);
+  const [ruleId, setRuleId] = useState('');
   const [wardItems, setWardItems] = useState<WardItem[]>([]);
   const [chargeLines, setChargeLines] = useState<Array<{ item_id: string; quantity: string }>>([{ item_id: '', quantity: '1' }]);
   const [chargeNote, setChargeNote] = useState('');
@@ -117,6 +127,7 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
       setEstimate(res.totals.estimated_total > 0 ? String(res.totals.estimated_total) : '');
       setDepositRequired(res.totals.deposit_required > 0 ? String(res.totals.deposit_required) : '');
       setEstimateNote(String(res.admission.estimate_note || ''));
+      setRuleId(res.admission.deposit_rule_id ? String(res.admission.deposit_rule_id) : '');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -125,6 +136,22 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (!canEstimate) return;
+    apiFetch<{ rules: DepositRule[] }>('/api/ipd/deposit-rules')
+      .then((r) => setRules(r.rules))
+      .catch(() => setRules([]));
+  }, [canEstimate]);
+
+  // Picking a rule (or changing the estimate) fills in the suggested deposit; staff can still overwrite it.
+  function suggest(rId: string, est: string) {
+    const rule = rules.find((r) => String(r.id) === rId);
+    if (!rule) return;
+    const e = Number(est);
+    if (rule.rule_type === 'fixed') setDepositRequired(String(Number(rule.value)));
+    else if (e > 0) setDepositRequired(((e * Number(rule.value)) / 100).toFixed(2));
+  }
 
   useEffect(() => {
     if (!canCharge) return;
@@ -217,8 +244,36 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
               <h4 className="font-semibold text-slate-900">Cost estimate and deposit</h4>
               <div className="flex flex-wrap gap-2 items-end">
                 <label className="flex flex-col gap-1">
+                  <span className="text-slate-600">Procedure / admission type</span>
+                  <select
+                    value={ruleId}
+                    onChange={(e) => {
+                      setRuleId(e.target.value);
+                      suggest(e.target.value, estimate);
+                    }}
+                    className="w-56 px-2 py-1.5 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="">{rules.length ? 'No rule (type the deposit)' : 'No rules set by admin'}</option>
+                    {rules.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} · {r.rule_type === 'percent' ? `${Number(r.value)}%` : `${Number(r.value).toFixed(2)} fixed`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
                   <span className="text-slate-600">Estimated total</span>
-                  <input type="number" min={0} step="0.01" value={estimate} onChange={(e) => setEstimate(e.target.value)} className="w-32 px-2 py-1.5 border border-slate-300 rounded-md" />
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={estimate}
+                    onChange={(e) => {
+                      setEstimate(e.target.value);
+                      suggest(ruleId, e.target.value);
+                    }}
+                    className="w-32 px-2 py-1.5 border border-slate-300 rounded-md"
+                  />
                 </label>
                 <label className="flex flex-col gap-1">
                   <span className="text-slate-600">Deposit required</span>
@@ -239,7 +294,12 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
                     run('Estimate saved', async () => {
                       const r = await apiFetch<{ deposit_required: number }>(`/api/ipd/admissions/${admissionId}/estimate`, {
                         method: 'PATCH',
-                        body: JSON.stringify({ estimated_total: Number(estimate), deposit_required: Number(depositRequired), note: estimateNote }),
+                        body: JSON.stringify({
+                          estimated_total: Number(estimate),
+                          deposit_required: Number(depositRequired),
+                          deposit_rule_id: ruleId ? Number(ruleId) : undefined,
+                          note: estimateNote,
+                        }),
                       });
                       return `Estimate saved. Cashier notified to collect a deposit of ${money(r.deposit_required)}.`;
                     })

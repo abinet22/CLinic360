@@ -879,6 +879,19 @@ async function initSqliteSchema(db: Database.Database) {
       FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
     );
 
+    CREATE TABLE IF NOT EXISTS ipd_deposit_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      rule_type TEXT NOT NULL DEFAULT 'percent',
+      value REAL NOT NULL,
+      description TEXT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER NULL,
+      updated_by INTEGER NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS stock_counts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       count_number TEXT NOT NULL UNIQUE,
@@ -1959,6 +1972,7 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'admissions', 'deposit_required REAL NOT NULL DEFAULT 0');
   safeAddColumn(db, 'admissions', 'estimate_note TEXT NULL');
   safeAddColumn(db, 'admissions', 'estimate_set_by INTEGER NULL');
+  safeAddColumn(db, 'admissions', 'deposit_rule_id INTEGER NULL');
   safeAddColumn(db, 'admissions', 'deposit_waiver_reason TEXT NULL');
   safeAddColumn(db, 'admissions', "bill_status TEXT NOT NULL DEFAULT 'open'");
   safeAddColumn(db, 'admissions', 'bill_submitted_by INTEGER NULL');
