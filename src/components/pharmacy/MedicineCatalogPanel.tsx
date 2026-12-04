@@ -126,7 +126,7 @@ export const MedicineCatalogPanel: React.FC<MedicineCatalogPanelProps> = ({ user
       storage_location: m.storage_location || 'Dispensary Shelf A',
       classification: m.classification || (m.prescription_required ? 'prescription_only' : 'otc'),
       batch_number: m.batch_number || '',
-      expiry_date: m.expiry_date || '2028-12-31',
+      expiry_date: m.expiry_date || '',
     });
     setEditModal({ mode: 'edit', item: m });
   }

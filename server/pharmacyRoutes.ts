@@ -344,11 +344,11 @@ export async function computePharmacyAnalytics(
     queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM medicines WHERE active = 1 AND stock_qty > 0 AND stock_qty <= reorder_level'),
     queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM medicines WHERE active = 1 AND stock_qty <= 0'),
     queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM stock_batches WHERE qty_on_hand > 0 AND status = 'active' AND expiry_date >= ? AND expiry_date <= ?",
+      "SELECT COUNT(*) AS cnt FROM stock_batches WHERE qty_on_hand > 0 AND status = 'active' AND expiry_date IS NOT NULL AND expiry_date >= ? AND expiry_date <= ?",
       [today, alertCutoff]
     ),
     queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM stock_batches WHERE qty_on_hand > 0 AND status = 'active' AND expiry_date < ?",
+      "SELECT COUNT(*) AS cnt FROM stock_batches WHERE qty_on_hand > 0 AND status = 'active' AND expiry_date IS NOT NULL AND expiry_date < ?",
       [today]
     ),
     queryOne<{ total_value: number; total_units: number }>(
@@ -383,7 +383,7 @@ export async function computePharmacyAnalytics(
               si.code AS item_code, si.name AS item_name, si.unit
        FROM stock_batches sb
        INNER JOIN store_items si ON si.id = sb.item_id
-       WHERE sb.qty_on_hand > 0 AND sb.status = 'active' AND sb.expiry_date <= ?
+       WHERE sb.qty_on_hand > 0 AND sb.status = 'active' AND sb.expiry_date IS NOT NULL AND sb.expiry_date <= ?
        ORDER BY sb.expiry_date ASC
        LIMIT 12`,
       [alertCutoff]
@@ -765,10 +765,12 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             `SELECT pi.*, m.code, m.medicine_name, m.generic_name, m.brand_name, m.strength, m.form, m.unit_of_measure,
                     m.stock_qty, m.unit_price AS catalog_unit_price, m.purchase_price, m.classification,
                     m.prescription_required, m.batch_number, m.expiry_date,
-                    si.id AS store_item_id
+                    si.id AS store_item_id,
+                    COALESCE(pi.master_id, ib.master_id) AS resolved_master_id
              FROM prescription_items pi
              INNER JOIN medicines m ON m.id = pi.medicine_id
              LEFT JOIN store_items si ON si.medicine_id = m.id
+             LEFT JOIN inventory_brand_skus ib ON ib.medicine_id = m.id
              WHERE pi.prescription_id IN (${ph})
              ORDER BY pi.id ASC`,
             rxIds
@@ -788,26 +790,94 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         ]);
 
         const today = await deps.getClinicToday();
-        const itemIds = [...new Set(allItems.map((i) => i.store_item_id).filter(Boolean))];
-        const batchesByItem = new Map<number, Array<{ id: number; batch_number: string; expiry_date: string; qty_on_hand: number; unit_cost: number }>>();
-        if (itemIds.length > 0) {
-          const bPh = itemIds.map(() => '?').join(',');
-          const batches = await query<{ id: number; item_id: number; batch_number: string; expiry_date: string; qty_on_hand: number; unit_cost: number }>(
-            `SELECT id, item_id, batch_number, expiry_date, qty_on_hand, unit_cost
-             FROM stock_batches
-             WHERE item_id IN (${bPh}) AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-             ORDER BY expiry_date ASC, id ASC`,
-            [...itemIds, today]
+        const masterIds = [...new Set(allItems.map((i) => Number(i.resolved_master_id || 0)).filter((x) => x > 0))];
+        const itemIds = [...new Set(allItems.map((i) => Number(i.store_item_id || 0)).filter((x) => x > 0))];
+
+        type BatchOptionRow = {
+          id: number;
+          item_id: number;
+          brand_sku_id: number | null;
+          master_id: number | null;
+          location: string;
+          batch_number: string;
+          expiry_date: string | null;
+          qty_on_hand: number;
+          unit_cost: number;
+          unit_selling_price: number;
+          brand_name: string | null;
+          manufacturer: string | null;
+          sku_code: string | null;
+          medicine_id: number | null;
+          effective_selling_price: number;
+        };
+
+        const batchesByMaster = new Map<number, BatchOptionRow[]>();
+        const batchesByItem = new Map<number, BatchOptionRow[]>();
+        const reserveByMaster = new Map<number, number>();
+        const reserveByItem = new Map<number, number>();
+
+        if (masterIds.length > 0 || itemIds.length > 0) {
+          const conds: string[] = [];
+          const bParams: unknown[] = [];
+          if (masterIds.length > 0) {
+            conds.push(`ib.master_id IN (${masterIds.map(() => '?').join(',')})`);
+            bParams.push(...masterIds);
+          }
+          if (itemIds.length > 0) {
+            conds.push(`sb.item_id IN (${itemIds.map(() => '?').join(',')})`);
+            bParams.push(...itemIds);
+          }
+
+          const batches = await query<BatchOptionRow>(
+            `SELECT sb.id, sb.item_id, COALESCE(sb.brand_sku_id, ib.id) AS brand_sku_id,
+                    ib.master_id, sb.location, sb.batch_number, sb.expiry_date,
+                    sb.qty_on_hand, sb.unit_cost, sb.unit_selling_price,
+                    COALESCE(ib.brand_name, m.brand_name, si.name) AS brand_name,
+                    COALESCE(ib.manufacturer, m.manufacturer) AS manufacturer,
+                    COALESCE(ib.sku_code, si.code) AS sku_code,
+                    COALESCE(ib.medicine_id, si.medicine_id) AS medicine_id,
+                    CASE
+                      WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price
+                      WHEN COALESCE(ib.default_selling_price, 0) > 0 THEN ib.default_selling_price
+                      ELSE COALESCE(m.unit_price, si.selling_price, 0)
+                    END AS effective_selling_price
+             FROM stock_batches sb
+             INNER JOIN store_items si ON si.id = sb.item_id
+             LEFT JOIN inventory_brand_skus ib ON ib.id = COALESCE(sb.brand_sku_id, (SELECT ib2.id FROM inventory_brand_skus ib2 WHERE ib2.store_item_id = sb.item_id LIMIT 1))
+             LEFT JOIN medicines m ON m.id = COALESCE(ib.medicine_id, si.medicine_id)
+             WHERE (${conds.join(' OR ')})
+               AND sb.location IN ('dispensary', 'main_store')
+               AND sb.status = 'active'
+               AND sb.qty_on_hand > 0
+               AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+             ORDER BY COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`,
+            [...bParams, today]
           );
+
           for (const b of batches) {
-            if (!batchesByItem.has(b.item_id)) batchesByItem.set(b.item_id, []);
-            batchesByItem.get(b.item_id)!.push({
-              id: b.id,
-              batch_number: b.batch_number,
-              expiry_date: b.expiry_date,
-              qty_on_hand: Number(b.qty_on_hand),
-              unit_cost: Number(b.unit_cost || 0),
-            });
+            const q = Number(b.qty_on_hand || 0);
+            if (b.location === 'dispensary') {
+              const norm: BatchOptionRow = {
+                ...b,
+                qty_on_hand: q,
+                unit_cost: Number(b.unit_cost || 0),
+                unit_selling_price: Number(b.effective_selling_price || 0),
+                effective_selling_price: Number(b.effective_selling_price || 0),
+              };
+              if (b.master_id) {
+                const mId = Number(b.master_id);
+                if (!batchesByMaster.has(mId)) batchesByMaster.set(mId, []);
+                batchesByMaster.get(mId)!.push(norm);
+              }
+              if (!batchesByItem.has(b.item_id)) batchesByItem.set(b.item_id, []);
+              batchesByItem.get(b.item_id)!.push(norm);
+            } else if (b.location === 'main_store') {
+              if (b.master_id) {
+                const mId = Number(b.master_id);
+                reserveByMaster.set(mId, (reserveByMaster.get(mId) || 0) + q);
+              }
+              reserveByItem.set(b.item_id, (reserveByItem.get(b.item_id) || 0) + q);
+            }
           }
         }
 
@@ -848,9 +918,20 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         const itemsByRx = new Map<number, Record<string, unknown>[]>();
         for (const it of allItems) {
           const storeItemId = Number(it.store_item_id || 0);
-          const batches = storeItemId ? batchesByItem.get(storeItemId) || [] : [];
+          const masterId = Number(it.resolved_master_id || 0);
+          const batches = masterId && batchesByMaster.has(masterId)
+            ? batchesByMaster.get(masterId)!
+            : storeItemId
+              ? batchesByItem.get(storeItemId) || []
+              : [];
+          it.master_id = masterId || null;
           it.fefo_batches = batches;
-          if (storeItemId) {
+          it.main_store_reserve_qty = masterId
+            ? reserveByMaster.get(masterId) || 0
+            : storeItemId
+              ? reserveByItem.get(storeItemId) || 0
+              : 0;
+          if (masterId || storeItemId) {
             it.stock_qty = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
           }
           if (!it.unit_price && it.catalog_unit_price) {
@@ -1037,6 +1118,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       const items = await query<{
         id: number;
         medicine_id: number;
+        master_id: number | null;
         code: string;
         medicine_name: string | null;
         generic_name: string;
@@ -1051,13 +1133,15 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         stock_qty: number;
         store_item_id: number | null;
       }>(
-        `SELECT pi.id, pi.medicine_id, m.code, m.medicine_name, m.generic_name, m.strength,
+        `SELECT pi.id, pi.medicine_id, COALESCE(pi.master_id, ib.master_id) AS master_id,
+                m.code, m.medicine_name, m.generic_name, m.strength,
                 pi.quantity, pi.selected_qty, pi.dispensed_qty, COALESCE(pi.pending_billed_qty, 0) AS pending_billed_qty,
                 pi.unit_price, m.unit_price AS med_unit_price, COALESCE(m.purchase_price, 0) AS purchase_price,
                 m.stock_qty, si.id AS store_item_id
          FROM prescription_items pi
          INNER JOIN medicines m ON m.id = pi.medicine_id
          LEFT JOIN store_items si ON si.medicine_id = m.id
+         LEFT JOIN inventory_brand_skus ib ON ib.medicine_id = m.id
          WHERE pi.prescription_id = ?
          ORDER BY pi.id ASC`,
         [id]
@@ -1065,7 +1149,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       if (items.length === 0) return { ok: false as const, error: 'Prescription has no items.', httpStatus: 400 };
 
       // Check existing unpaid pharmacy_sales on this Rx to prevent accidental duplicate billing
-      const selMap = new Map<number, { qty: number; markExternal: boolean }>();
+      const selMap = new Map<number, { qty: number; markExternal: boolean; selectedBatchId?: number; selectedBrandSkuId?: number }>();
       if (Array.isArray(requestedItems)) {
         for (const r of requestedItems) {
           if (r?.item_id) {
@@ -1073,6 +1157,8 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             selMap.set(Number(r.item_id), {
               qty: Math.max(0, Math.floor(rawQty)),
               markExternal: Boolean(r.mark_external),
+              selectedBatchId: r.selected_batch_id ? Number(r.selected_batch_id) : undefined,
+              selectedBrandSkuId: r.selected_brand_sku_id ? Number(r.selected_brand_sku_id) : undefined,
             });
           }
         }
@@ -1081,6 +1167,11 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       const billLines: Array<{
         rxItemId: number;
         medicineId: number;
+        brandSkuId: number | null;
+        stockBatchId: number | null;
+        brandName: string | null;
+        batchNumber: string | null;
+        expiryDate: string | null;
         code: string;
         medName: string;
         genericName: string;
@@ -1124,15 +1215,101 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         if (requestedSel > 0) {
           let avail = Number(item.stock_qty || 0);
           let estCost = Number(item.purchase_price || Number(item.med_unit_price || 0) * 0.55);
-          if (item.store_item_id) {
-            const batches = await query<{ qty_on_hand: number; unit_cost: number }>(
-              `SELECT qty_on_hand, unit_cost FROM stock_batches
-               WHERE item_id = ? AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-               ORDER BY expiry_date ASC, id ASC`,
-              [item.store_item_id, today]
+          let resolvedUnitPrice = Number(item.unit_price || item.med_unit_price || 0);
+          let chosenMedicineId = item.medicine_id;
+          let chosenCode = item.code;
+          let chosenMedName = item.medicine_name || `${item.generic_name} ${item.strength}`;
+          let chosenBrandSkuId: number | null = null;
+          let chosenStockBatchId: number | null = null;
+          let chosenBrandName: string | null = null;
+          let chosenBatchNum: string | null = null;
+          let chosenExpiry: string | null = null;
+
+          if (item.master_id || item.store_item_id) {
+            const batchRows = await query<{
+              id: number;
+              qty_on_hand: number;
+              unit_cost: number;
+              unit_selling_price: number;
+              batch_number: string;
+              expiry_date: string | null;
+              brand_sku_id: number | null;
+              brand_name: string | null;
+              sku_code: string | null;
+              medicine_id: number | null;
+              effective_selling_price: number;
+            }>(
+              `SELECT sb.id, sb.qty_on_hand, sb.unit_cost, sb.unit_selling_price, sb.batch_number, sb.expiry_date,
+                      COALESCE(sb.brand_sku_id, ib.id) AS brand_sku_id,
+                      COALESCE(ib.brand_name, m.brand_name, si.name) AS brand_name,
+                      COALESCE(ib.sku_code, si.code) AS sku_code,
+                      COALESCE(ib.medicine_id, si.medicine_id) AS medicine_id,
+                      CASE
+                        WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price
+                        WHEN COALESCE(ib.default_selling_price, 0) > 0 THEN ib.default_selling_price
+                        ELSE COALESCE(m.unit_price, si.selling_price, 0)
+                      END AS effective_selling_price
+               FROM stock_batches sb
+               INNER JOIN store_items si ON si.id = sb.item_id
+               LEFT JOIN inventory_brand_skus ib ON ib.id = COALESCE(sb.brand_sku_id, (SELECT ib2.id FROM inventory_brand_skus ib2 WHERE ib2.store_item_id = sb.item_id LIMIT 1))
+               LEFT JOIN medicines m ON m.id = COALESCE(ib.medicine_id, si.medicine_id)
+               WHERE ${item.master_id ? 'ib.master_id = ?' : 'sb.item_id = ?'}
+                 AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+               ORDER BY COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`,
+              [item.master_id || item.store_item_id, today]
             );
-            avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
-            if (batches[0]?.unit_cost) estCost = Number(batches[0].unit_cost);
+
+            if (reqSpec?.selectedBatchId) {
+              const picked = batchRows.find((b) => b.id === reqSpec.selectedBatchId);
+              if (!picked) {
+                return {
+                  ok: false as const,
+                  error: `Selected batch #${reqSpec.selectedBatchId} is unavailable, expired, or does not belong to ${item.generic_name}.`,
+                  httpStatus: 409,
+                };
+              }
+              avail = Number(picked.qty_on_hand || 0);
+              if (requestedSel > avail) {
+                return {
+                  ok: false as const,
+                  error: `Selected batch ${picked.batch_number} (${picked.brand_name || item.generic_name}) only has ${avail} unit(s) available; reduce quantity or split across batches.`,
+                  httpStatus: 409,
+                };
+              }
+              estCost = Number(picked.unit_cost || estCost);
+              if (Number(picked.effective_selling_price || 0) > 0) resolvedUnitPrice = Number(picked.effective_selling_price);
+              if (picked.medicine_id) chosenMedicineId = Number(picked.medicine_id);
+              if (picked.sku_code) chosenCode = picked.sku_code;
+              if (picked.brand_name) {
+                chosenBrandName = picked.brand_name;
+                chosenMedName = `${picked.brand_name} (${item.generic_name} ${item.strength})`.trim();
+              }
+              chosenBrandSkuId = picked.brand_sku_id;
+              chosenStockBatchId = picked.id;
+              chosenBatchNum = picked.batch_number;
+              chosenExpiry = picked.expiry_date;
+            } else {
+              const brandFiltered = reqSpec?.selectedBrandSkuId
+                ? batchRows.filter((b) => Number(b.brand_sku_id) === reqSpec.selectedBrandSkuId)
+                : batchRows;
+              avail = brandFiltered.reduce((s, b) => s + Number(b.qty_on_hand), 0);
+              const firstBatch = brandFiltered[0];
+              if (firstBatch) {
+                estCost = Number(firstBatch.unit_cost || estCost);
+                if (Number(firstBatch.effective_selling_price || 0) > 0) resolvedUnitPrice = Number(firstBatch.effective_selling_price);
+                if (firstBatch.medicine_id) chosenMedicineId = Number(firstBatch.medicine_id);
+                if (firstBatch.sku_code) chosenCode = firstBatch.sku_code;
+                if (firstBatch.brand_name) {
+                  chosenBrandName = firstBatch.brand_name;
+                  chosenMedName = `${firstBatch.brand_name} (${item.generic_name} ${item.strength})`.trim();
+                }
+                chosenBrandSkuId = firstBatch.brand_sku_id;
+                chosenStockBatchId = firstBatch.id;
+                chosenBatchNum = firstBatch.batch_number;
+                chosenExpiry = firstBatch.expiry_date;
+              }
+            }
           }
 
           if (requestedSel > avail) {
@@ -1143,15 +1320,22 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             };
           }
 
-          const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(item.unit_price || item.med_unit_price || 0);
+          const unitPrice = patient?.patient_type === 'exempt' ? 0 : resolvedUnitPrice;
           const lineTotal = Number((requestedSel * unitPrice).toFixed(2));
           billLines.push({
             rxItemId: item.id,
-            medicineId: item.medicine_id,
-            code: item.code,
-            medName: item.medicine_name || `${item.generic_name} ${item.strength}`,
+            medicineId: chosenMedicineId,
+            brandSkuId: chosenBrandSkuId,
+            stockBatchId: chosenStockBatchId,
+            brandName: chosenBrandName,
+            batchNumber: chosenBatchNum,
+            expiryDate: chosenExpiry,
+            code: chosenCode,
+            medName: chosenMedName,
             genericName: `${item.generic_name} ${item.strength}`.trim(),
-            desc: `${item.generic_name} ${item.strength}`.trim(),
+            desc: chosenBrandName
+              ? `${chosenBrandName} (${item.generic_name} ${item.strength}${chosenBatchNum ? ` · ${chosenBatchNum}` : ''})`.trim()
+              : `${item.generic_name} ${item.strength}`.trim(),
             qty: requestedSel,
             unitPrice,
             purchaseCost: Number(estCost.toFixed(2)),
@@ -1285,13 +1469,17 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       for (const line of billLines) {
         await execute(
           `INSERT INTO pharmacy_sale_items (
-            sale_id, prescription_item_id, medicine_id, medicine_name, generic_name, code,
-            quantity, unit_price, purchase_cost, line_total, dispensed_qty
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+            sale_id, prescription_item_id, medicine_id, brand_sku_id, stock_batch_id, brand_name,
+            medicine_name, generic_name, code, quantity, unit_price, purchase_cost, line_total,
+            dispensed_qty, batch_number, expiry_date
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
           [
             saleRes.insertId,
             line.rxItemId,
             line.medicineId,
+            line.brandSkuId,
+            line.stockBatchId,
+            line.brandName,
             line.medName,
             line.genericName,
             line.code,
@@ -1299,6 +1487,8 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             line.unitPrice,
             line.purchaseCost,
             line.lineTotal,
+            line.batchNumber,
+            line.expiryDate,
           ]
         );
       }
@@ -1583,6 +1773,10 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         saleItemId: number | null;
         rxItemId: number | null;
         medicineId: number;
+        brandSkuId: number | null;
+        stockBatchId: number | null;
+        brandName: string | null;
+        masterId: number | null;
         medName: string;
         genericName: string;
         prescribedQty: number;
@@ -1598,6 +1792,9 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
           id: number;
           prescription_item_id: number | null;
           medicine_id: number;
+          brand_sku_id: number | null;
+          stock_batch_id: number | null;
+          brand_name: string | null;
           medicine_name: string;
           generic_name: string;
           quantity: number;
@@ -1606,11 +1803,14 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
           rx_qty: number | null;
           rx_dispensed: number | null;
           store_item_id: number | null;
+          master_id: number | null;
         }>(
-          `SELECT psi.*, pi.quantity AS rx_qty, pi.dispensed_qty AS rx_dispensed, si.id AS store_item_id
+          `SELECT psi.*, pi.quantity AS rx_qty, pi.dispensed_qty AS rx_dispensed, si.id AS store_item_id,
+                  COALESCE(ib.master_id, pi.master_id) AS master_id
            FROM pharmacy_sale_items psi
            LEFT JOIN prescription_items pi ON pi.id = psi.prescription_item_id
            LEFT JOIN store_items si ON si.medicine_id = psi.medicine_id
+           LEFT JOIN inventory_brand_skus ib ON ib.id = COALESCE(psi.brand_sku_id, (SELECT ib2.id FROM inventory_brand_skus ib2 WHERE ib2.medicine_id = psi.medicine_id LIMIT 1))
            WHERE psi.sale_id = ?
            ORDER BY psi.id ASC`,
           [sale.id]
@@ -1621,6 +1821,10 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             saleItemId: si.id,
             rxItemId: si.prescription_item_id,
             medicineId: si.medicine_id,
+            brandSkuId: si.brand_sku_id ?? null,
+            stockBatchId: si.stock_batch_id ?? null,
+            brandName: si.brand_name ?? null,
+            masterId: si.master_id ?? null,
             medName: si.medicine_name,
             genericName: si.generic_name,
             prescribedQty: Number(si.rx_qty ?? si.quantity),
@@ -1634,20 +1838,25 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         const pItems = await query<{
           id: number;
           medicine_id: number;
+          master_id: number | null;
           medicine_name: string | null;
           generic_name: string;
+          brand_name: string | null;
           strength: string;
           quantity: number;
           selected_qty: number | null;
           dispensed_qty: number;
           unit_price: number;
           store_item_id: number | null;
+          brand_sku_id: number | null;
         }>(
-          `SELECT pi.id, pi.medicine_id, m.medicine_name, m.generic_name, m.strength,
-                  pi.quantity, pi.selected_qty, pi.dispensed_qty, pi.unit_price, si.id AS store_item_id
+          `SELECT pi.id, pi.medicine_id, COALESCE(pi.master_id, ib.master_id) AS master_id,
+                  m.medicine_name, m.generic_name, m.brand_name, m.strength,
+                  pi.quantity, pi.selected_qty, pi.dispensed_qty, pi.unit_price, si.id AS store_item_id, ib.id AS brand_sku_id
            FROM prescription_items pi
            INNER JOIN medicines m ON m.id = pi.medicine_id
            LEFT JOIN store_items si ON si.medicine_id = m.id
+           LEFT JOIN inventory_brand_skus ib ON ib.medicine_id = m.id
            WHERE pi.prescription_id = ?
            ORDER BY pi.id ASC`,
           [rx.id]
@@ -1659,6 +1868,10 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             saleItemId: null,
             rxItemId: pi.id,
             medicineId: pi.medicine_id,
+            brandSkuId: pi.brand_sku_id ?? null,
+            stockBatchId: null,
+            brandName: pi.brand_name ?? null,
+            masterId: pi.master_id ?? null,
             medName: pi.medicine_name || `${pi.generic_name} ${pi.strength}`,
             genericName: `${pi.generic_name} ${pi.strength}`.trim(),
             prescribedQty: Number(pi.quantity),
@@ -1670,11 +1883,14 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         }
       }
 
-      const batchAllocations: Array<{ medicine: string; qty: number; batches: Array<{ batch: string; expiry: string; taken: number; unitCost: number }> }> = [];
+      const batchAllocations: Array<{ medicine: string; qty: number; batches: Array<{ batch: string; expiry: string | null; taken: number; unitCost: number }> }> = [];
       const dispenseLinesToInsert: Array<{
         saleItemId: number | null;
         rxItemId: number | null;
         medicineId: number;
+        brandSkuId: number | null;
+        stockBatchId: number | null;
+        brandName: string | null;
         medName: string;
         genericName: string;
         prescribedQty: number;
@@ -1708,17 +1924,55 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
           }
         }
 
-        const usedBatches: Array<{ batch: string; expiry: string; taken: number; unitCost: number }> = [];
+        const usedBatches: Array<{ id: number; itemId: number; medicineId: number | null; brandSkuId: number | null; brandName: string | null; batch: string; expiry: string | null; taken: number; unitCost: number }> = [];
         let lineAvgCost = 0;
 
-        if (cand.storeItemId) {
-          const activeBatches = await query<{ id: number; batch_number: string; expiry_date: string; qty_on_hand: number; unit_cost: number }>(
-            `SELECT id, batch_number, expiry_date, qty_on_hand, unit_cost
-             FROM stock_batches
-             WHERE item_id = ? AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-             ORDER BY expiry_date ASC, id ASC`,
-            [cand.storeItemId, today]
+        if (cand.storeItemId || cand.masterId || cand.stockBatchId) {
+          const scopeClauses: string[] = [];
+          const scopeParams: unknown[] = [];
+          if (cand.stockBatchId) {
+            scopeClauses.push('sb.id = ?');
+            scopeParams.push(cand.stockBatchId);
+          }
+          if (cand.masterId) {
+            scopeClauses.push('ib.master_id = ?');
+            scopeParams.push(cand.masterId);
+          }
+          if (cand.storeItemId) {
+            scopeClauses.push('sb.item_id = ?');
+            scopeParams.push(cand.storeItemId);
+          }
+          const activeBatches = await query<{
+            id: number;
+            item_id: number;
+            brand_sku_id: number | null;
+            brand_name: string | null;
+            medicine_id: number | null;
+            batch_number: string;
+            expiry_date: string | null;
+            qty_on_hand: number;
+            unit_cost: number;
+          }>(
+            `SELECT sb.id, sb.item_id, COALESCE(sb.brand_sku_id, ib.id) AS brand_sku_id,
+                    COALESCE(ib.brand_name, m.brand_name) AS brand_name,
+                    COALESCE(ib.medicine_id, si.medicine_id) AS medicine_id,
+                    sb.batch_number, sb.expiry_date, sb.qty_on_hand, sb.unit_cost
+             FROM stock_batches sb
+             INNER JOIN store_items si ON si.id = sb.item_id
+             LEFT JOIN inventory_brand_skus ib ON ib.id = COALESCE(sb.brand_sku_id, (SELECT ib2.id FROM inventory_brand_skus ib2 WHERE ib2.store_item_id = sb.item_id LIMIT 1))
+             LEFT JOIN medicines m ON m.id = COALESCE(ib.medicine_id, si.medicine_id)
+             WHERE (${scopeClauses.join(' OR ')})
+               AND sb.location = 'dispensary'
+               AND sb.status = 'active'
+               AND sb.qty_on_hand > 0
+               AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+             ORDER BY
+               CASE WHEN sb.id = ? THEN 0 WHEN COALESCE(sb.brand_sku_id, ib.id) = ? THEN 1 ELSE 2 END,
+               COALESCE(sb.expiry_date, '9999-12-31') ASC,
+               sb.id ASC`,
+            [...scopeParams, today, cand.stockBatchId ?? -1, cand.brandSkuId ?? -1]
           );
+
           const totalAvail = activeBatches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
           if (totalAvail < qtyNow) {
             return {
@@ -1730,6 +1984,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
 
           let need = qtyNow;
           let lineCostSum = 0;
+          const syncedMedIds = new Set<number>([cand.medicineId]);
           for (const b of activeBatches) {
             if (need <= 0) break;
             const take = Math.min(need, Number(b.qty_on_hand));
@@ -1747,13 +2002,26 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             await execute(
               `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, created_by)
                VALUES (?, ?, 'dispensary', 'dispense', ?, ?, ?, ?, ?, ?)`,
-              [cand.storeItemId, b.id, -take, unitCost, batchCost, sale ? 'pharmacy_sale' : 'prescription', sale ? Number(sale.id) : rx!.id, user.id]
+              [b.item_id, b.id, -take, unitCost, batchCost, sale ? 'pharmacy_sale' : 'prescription', sale ? Number(sale.id) : rx!.id, user.id]
             );
-            usedBatches.push({ batch: b.batch_number, expiry: b.expiry_date, taken: take, unitCost });
+            if (b.medicine_id) syncedMedIds.add(Number(b.medicine_id));
+            usedBatches.push({
+              id: b.id,
+              itemId: b.item_id,
+              medicineId: b.medicine_id,
+              brandSkuId: b.brand_sku_id,
+              brandName: b.brand_name,
+              batch: b.batch_number,
+              expiry: b.expiry_date,
+              taken: take,
+              unitCost,
+            });
             need -= take;
           }
           lineAvgCost = Number((lineCostSum / qtyNow).toFixed(2));
-          await deps.syncMedicineFromBatches(cand.medicineId);
+          for (const mId of syncedMedIds) {
+            await deps.syncMedicineFromBatches(mId);
+          }
         } else {
           const stockRes = await execute('UPDATE medicines SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?', [
             qtyNow,
@@ -1776,9 +2044,22 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
              SET dispensed_qty = dispensed_qty + ?,
                  batch_number = COALESCE(batch_number, ?),
                  expiry_date = COALESCE(expiry_date, ?),
+                 brand_sku_id = COALESCE(brand_sku_id, ?),
+                 stock_batch_id = COALESCE(stock_batch_id, ?),
+                 brand_name = COALESCE(brand_name, ?),
                  purchase_cost = CASE WHEN ? > 0 THEN ? ELSE purchase_cost END
              WHERE id = ?`,
-            [qtyNow, primaryBatch?.batch || null, primaryBatch?.expiry || null, lineAvgCost, lineAvgCost, cand.saleItemId]
+            [
+              qtyNow,
+              primaryBatch?.batch || null,
+              primaryBatch?.expiry || null,
+              primaryBatch?.brandSkuId ?? null,
+              primaryBatch?.id ?? null,
+              primaryBatch?.brandName ?? null,
+              lineAvgCost,
+              lineAvgCost,
+              cand.saleItemId,
+            ]
           );
         }
         if (cand.rxItemId) {
@@ -1792,11 +2073,18 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
           );
         }
 
-        batchAllocations.push({ medicine: cand.genericName, qty: qtyNow, batches: usedBatches });
+        batchAllocations.push({
+          medicine: cand.genericName,
+          qty: qtyNow,
+          batches: usedBatches.map((u) => ({ batch: u.batch, expiry: u.expiry, taken: u.taken, unitCost: u.unitCost })),
+        });
         dispenseLinesToInsert.push({
           saleItemId: cand.saleItemId,
           rxItemId: cand.rxItemId,
-          medicineId: cand.medicineId,
+          medicineId: primaryBatch?.medicineId || cand.medicineId,
+          brandSkuId: cand.brandSkuId ?? primaryBatch?.brandSkuId ?? null,
+          stockBatchId: cand.stockBatchId ?? primaryBatch?.id ?? null,
+          brandName: cand.brandName ?? primaryBatch?.brandName ?? null,
           medName: cand.medName,
           genericName: cand.genericName,
           prescribedQty: cand.prescribedQty,
@@ -1855,15 +2143,18 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       for (const dl of dispenseLinesToInsert) {
         await execute(
           `INSERT INTO pharmacy_dispense_items (
-            dispense_record_id, sale_item_id, prescription_item_id, medicine_id,
+            dispense_record_id, sale_item_id, prescription_item_id, medicine_id, brand_sku_id, stock_batch_id, brand_name,
             medicine_name, generic_name, prescribed_qty, previously_dispensed_qty,
             dispensed_now_qty, remaining_qty, batch_number, expiry_date, unit_price, unit_cost
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             dispRecRes.insertId,
             dl.saleItemId,
             dl.rxItemId,
             dl.medicineId,
+            dl.brandSkuId,
+            dl.stockBatchId,
+            dl.brandName,
             dl.medName,
             dl.genericName,
             dl.prescribedQty,
@@ -2032,6 +2323,9 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
 
         const saleLines: Array<{
           medicineId: number;
+          brandSkuId: number | null;
+          stockBatchId: number | null;
+          brandName: string | null;
           code: string;
           medName: string;
           genericName: string;
@@ -2086,15 +2380,39 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
 
           let avail = Number(med.stock_qty || 0);
           let estCost = Number(med.purchase_price || Number(med.unit_price || 0) * 0.55);
+          let unitPrice = Number(med.unit_price || 0);
+          let chosenBatchId: number | null = null;
+          let chosenBrandSkuId: number | null = null;
+          let chosenBrandName: string | null = null;
+
           if (med.store_item_id) {
-            const batches = await query<{ qty_on_hand: number; unit_cost: number }>(
-              `SELECT qty_on_hand, unit_cost FROM stock_batches
-               WHERE item_id = ? AND location = 'dispensary' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-               ORDER BY expiry_date ASC, id ASC`,
-              [med.store_item_id, today]
+            const batches = await query<{
+              id: number;
+              qty_on_hand: number;
+              unit_cost: number;
+              unit_selling_price: number;
+              brand_sku_id: number | null;
+              brand_name: string | null;
+            }>(
+              `SELECT sb.id, sb.qty_on_hand, sb.unit_cost, sb.unit_selling_price, sb.brand_sku_id, ib.brand_name
+               FROM stock_batches sb
+               LEFT JOIN inventory_brand_skus ib ON ib.id = sb.brand_sku_id
+               WHERE sb.item_id = ? AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+               ORDER BY CASE WHEN sb.id = ? THEN 0 ELSE 1 END, COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`,
+              [med.store_item_id, today, reqLine?.stock_batch_id ? Number(reqLine.stock_batch_id) : -1]
             );
             avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
-            if (batches[0]?.unit_cost) estCost = Number(batches[0].unit_cost);
+            const first = reqLine?.stock_batch_id
+              ? batches.find((b) => b.id === Number(reqLine.stock_batch_id)) || batches[0]
+              : batches[0];
+            if (first) {
+              if (first.unit_cost) estCost = Number(first.unit_cost);
+              if (Number(first.unit_selling_price || 0) > 0) unitPrice = Number(first.unit_selling_price);
+              chosenBatchId = reqLine?.stock_batch_id ? first.id : null;
+              chosenBrandSkuId = first.brand_sku_id ?? null;
+              chosenBrandName = first.brand_name ?? null;
+            }
           }
 
           if (qty > avail) {
@@ -2105,10 +2423,12 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
             };
           }
 
-          const unitPrice = Number(med.unit_price || 0);
           const lineTotal = Number((qty * unitPrice).toFixed(2));
           saleLines.push({
             medicineId: med.id,
+            brandSkuId: chosenBrandSkuId,
+            stockBatchId: chosenBatchId,
+            brandName: chosenBrandName,
             code: med.code,
             medName: med.medicine_name || `${med.generic_name} ${med.strength}`.trim(),
             genericName: `${med.generic_name} ${med.strength}`.trim(),
@@ -2202,10 +2522,24 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         for (const l of saleLines) {
           await execute(
             `INSERT INTO pharmacy_sale_items (
-              sale_id, prescription_item_id, medicine_id, medicine_name, generic_name, code,
+              sale_id, prescription_item_id, medicine_id, brand_sku_id, stock_batch_id, brand_name,
+              medicine_name, generic_name, code,
               quantity, unit_price, purchase_cost, line_total, dispensed_qty
-            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-            [saleRes.insertId, l.medicineId, l.medName, l.genericName, l.code, l.qty, l.unitPrice, l.purchaseCost, l.lineTotal]
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+            [
+              saleRes.insertId,
+              l.medicineId,
+              l.brandSkuId,
+              l.stockBatchId,
+              l.brandName,
+              l.medName,
+              l.genericName,
+              l.code,
+              l.qty,
+              l.unitPrice,
+              l.purchaseCost,
+              l.lineTotal,
+            ]
           );
         }
 
@@ -2427,8 +2761,22 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
     );
 
     const today = await deps.getClinicToday();
-    const batches = await query<{ item_id: number; qty_on_hand: number; batch_number: string; expiry_date: string; unit_cost: number; location: string }>(
-      "SELECT item_id, qty_on_hand, batch_number, expiry_date, unit_cost, location FROM stock_batches WHERE status = 'active' AND qty_on_hand > 0 ORDER BY expiry_date ASC"
+    const batches = await query<{
+      id: number;
+      item_id: number;
+      brand_sku_id: number | null;
+      qty_on_hand: number;
+      batch_number: string;
+      expiry_date: string | null;
+      unit_cost: number;
+      unit_selling_price: number;
+      location: string;
+    }>(
+      `SELECT sb.id, sb.item_id, sb.brand_sku_id, sb.qty_on_hand, sb.batch_number, sb.expiry_date,
+              sb.unit_cost, sb.unit_selling_price, sb.location
+       FROM stock_batches sb
+       WHERE sb.status = 'active' AND sb.qty_on_hand > 0
+       ORDER BY COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`
     );
     const byItem = new Map<number, typeof batches>();
     for (const b of batches) {
@@ -2439,9 +2787,9 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
     for (const m of medicines) {
       const sId = Number(m.store_item_id || 0);
       const itemBatches = sId ? byItem.get(sId) || [] : [];
-      const dispValid = itemBatches.filter((b) => b.location === 'dispensary' && b.expiry_date >= today);
-      const storeValid = itemBatches.filter((b) => b.location === 'main_store' && b.expiry_date >= today);
-      const expired = itemBatches.filter((b) => b.expiry_date < today);
+      const dispValid = itemBatches.filter((b) => b.location === 'dispensary' && (!b.expiry_date || b.expiry_date >= today));
+      const storeValid = itemBatches.filter((b) => b.location === 'main_store' && (!b.expiry_date || b.expiry_date >= today));
+      const expired = itemBatches.filter((b) => Boolean(b.expiry_date) && b.expiry_date! < today);
       m.dispensary_stock = sId ? dispValid.reduce((s, b) => s + Number(b.qty_on_hand), 0) : Number(m.stock_qty || 0);
       m.main_store_stock = storeValid.reduce((s, b) => s + Number(b.qty_on_hand), 0);
       m.expired_stock = expired.reduce((s, b) => s + Number(b.qty_on_hand), 0);
@@ -2886,7 +3234,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         unit_cost: number;
       }>('SELECT * FROM pharmacy_purchase_order_items WHERE po_id = ?', [poId]);
 
-      const recMap = new Map<number, { qty: number; batch: string; expiry: string; cost?: number }>();
+      const recMap = new Map<number, { qty: number; batch: string; expiry: string; cost?: number; sellPrice?: number }>();
       if (Array.isArray(recItems)) {
         for (const r of recItems) {
           if (r?.item_id) {
@@ -2895,10 +3243,17 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
               batch: String(r.batch_number || '').trim(),
               expiry: String(r.expiry_date || '').slice(0, 10),
               cost: r.unit_cost !== undefined ? Number(r.unit_cost) : undefined,
+              sellPrice: r.unit_selling_price !== undefined ? Number(r.unit_selling_price) : undefined,
             });
           }
         }
       }
+
+      const grnNumber = await nextSequence('GRN');
+      const grnRes = await execute(
+        'INSERT INTO goods_receipts (grn_number, supplier_name, invoice_ref, total_cost, notes, received_by) VALUES (?, ?, ?, 0, ?, ?)',
+        [grnNumber, po.supplier_name, invoice_ref || po.po_number, `Pharmacy PO ${po.po_number} (${location})`, req.user!.id]
+      );
 
       let totalReceivedCost = 0;
       let linesReceived = 0;
@@ -2916,10 +3271,25 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
         const batchNum = spec?.batch || `${po.po_number}-${poi.id}`;
         const unitCost = spec?.cost !== undefined ? spec.cost : Number(poi.unit_cost || 0);
         const storeItemId = poi.store_item_id || (await ensureStoreItemForMedicine(poi.medicine_id));
+        const brandMeta = await queryOne<{ id: number; default_selling_price: number }>(
+          'SELECT id, default_selling_price FROM inventory_brand_skus WHERE store_item_id = ? LIMIT 1',
+          [storeItemId]
+        );
+        const medMeta = await queryOne<{ unit_price: number }>('SELECT unit_price FROM medicines WHERE id = ?', [poi.medicine_id]);
+        const unitSell =
+          spec?.sellPrice !== undefined && spec.sellPrice >= 0
+            ? spec.sellPrice
+            : Number(brandMeta?.default_selling_price || medMeta?.unit_price || 0);
+
+        await execute(
+          'INSERT INTO grn_items (grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, unit_selling_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [grnRes.insertId, storeItemId, brandMeta?.id ?? null, batchNum, expiryDate, recQty, unitCost, unitSell]
+        );
 
         const batchRes = await execute(
-          'INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, qty_on_hand, unit_cost, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [storeItemId, location, batchNum, expiryDate, recQty, unitCost, 'active']
+          `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+          [storeItemId, brandMeta?.id ?? null, location, batchNum, expiryDate, recQty, recQty, unitCost, unitSell]
         );
         const lineCost = Number((recQty * unitCost).toFixed(2));
         totalReceivedCost = Number((totalReceivedCost + lineCost).toFixed(2));
@@ -2934,15 +3304,14 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
           'UPDATE pharmacy_purchase_order_items SET received_qty = received_qty + ?, batch_number = ?, expiry_date = ? WHERE id = ?',
           [recQty, batchNum, expiryDate, poi.id]
         );
-        if (unitCost > 0) {
-          await execute('UPDATE medicines SET purchase_price = ? WHERE id = ?', [unitCost, poi.medicine_id]);
-        }
         await deps.syncMedicineFromBatches(poi.medicine_id);
       }
 
       if (linesReceived === 0) {
         return { ok: false as const, error: 'Specify positive received_qty for at least one PO line.', httpStatus: 400 };
       }
+
+      await execute('UPDATE goods_receipts SET total_cost = ? WHERE id = ?', [totalReceivedCost, grnRes.insertId]);
 
       const afterItems = await query<{ ordered_qty: number; received_qty: number }>(
         'SELECT ordered_qty, received_qty FROM pharmacy_purchase_order_items WHERE po_id = ?',
@@ -2959,14 +3328,14 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
       if (totalReceivedCost > 0) {
         const billNum = await nextSequence('AP');
         await execute(
-          `INSERT INTO supplier_bills (bill_number, supplier_name, invoice_ref, bill_date, due_date, total_amount, paid_amount, status, notes)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 'open', ?)`,
-          [billNum, po.supplier_name, invoice_ref || po.po_number, today, addDaysIso(today, 30), totalReceivedCost, `Pharmacy PO receiving ${po.po_number}`]
+          `INSERT INTO supplier_bills (bill_number, grn_id, supplier_name, invoice_ref, bill_date, due_date, total_amount, paid_amount, status, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'open', ?)`,
+          [billNum, grnRes.insertId, po.supplier_name, invoice_ref || po.po_number, today, addDaysIso(today, 30), totalReceivedCost, `Pharmacy PO receiving ${po.po_number} (${grnNumber})`]
         );
         await deps.postJournalEntry({
           sourceType: 'grn_receipt',
           sourceId: poId,
-          description: `Pharmacy PO ${po.po_number} stock received from ${po.supplier_name}`,
+          description: `Pharmacy PO ${po.po_number} (${grnNumber}) received from ${po.supplier_name}`,
           postedBy: req.user!.id,
           lines: [
             { accountCode: '1200', debit: totalReceivedCost, memo: `${po.po_number} (${location})` },
@@ -3482,7 +3851,7 @@ export function createPharmacyRouter(deps: PharmacyRouterDeps) {
                 si.code AS item_code, si.name AS item_name
          FROM stock_batches sb
          INNER JOIN store_items si ON si.id = sb.item_id
-         WHERE si.category = 'medicine' AND sb.qty_on_hand > 0 AND sb.status = 'active' AND sb.expiry_date <= ?
+         WHERE si.category = 'medicine' AND sb.qty_on_hand > 0 AND sb.status = 'active' AND sb.expiry_date IS NOT NULL AND sb.expiry_date <= ?
          ORDER BY sb.expiry_date ASC`,
         [addDaysIso(today, 90)]
       ),

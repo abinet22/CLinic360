@@ -663,6 +663,33 @@ async function initSqliteSchema(db: Database.Database) {
       FOREIGN KEY (admission_id) REFERENCES admissions(id)
     );
 
+    CREATE TABLE IF NOT EXISTS inventory_locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      location_type TEXT NOT NULL DEFAULT 'clinical_dept',
+      department_name TEXT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS inventory_item_masters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      master_code TEXT NOT NULL UNIQUE,
+      generic_name TEXT NOT NULL,
+      item_type TEXT NOT NULL DEFAULT 'medicine',
+      sub_category TEXT NOT NULL DEFAULT 'prescription',
+      dosage_form_or_spec TEXT NOT NULL DEFAULT 'Unit',
+      strength TEXT NULL,
+      base_uom TEXT NOT NULL DEFAULT 'Unit',
+      reorder_level INTEGER NOT NULL DEFAULT 25,
+      requires_expiry INTEGER NOT NULL DEFAULT 1,
+      notes TEXT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS store_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       code TEXT NOT NULL UNIQUE,
@@ -677,18 +704,52 @@ async function initSqliteSchema(db: Database.Database) {
       FOREIGN KEY (medicine_id) REFERENCES medicines(id)
     );
 
+    CREATE TABLE IF NOT EXISTS inventory_brand_skus (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      master_id INTEGER NOT NULL,
+      sku_code TEXT NOT NULL UNIQUE,
+      brand_name TEXT NOT NULL,
+      manufacturer TEXT NULL,
+      barcode TEXT NULL,
+      store_item_id INTEGER NULL,
+      medicine_id INTEGER NULL,
+      default_unit_cost REAL NOT NULL DEFAULT 0,
+      default_selling_price REAL NOT NULL DEFAULT 0,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (master_id) REFERENCES inventory_item_masters(id),
+      FOREIGN KEY (store_item_id) REFERENCES store_items(id),
+      FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS inventory_uom_conversions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      brand_sku_id INTEGER NOT NULL,
+      uom_name TEXT NOT NULL,
+      conversion_to_base INTEGER NOT NULL DEFAULT 1,
+      is_purchase_default INTEGER NOT NULL DEFAULT 0,
+      is_dispense_default INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (brand_sku_id) REFERENCES inventory_brand_skus(id)
+    );
+
     CREATE TABLE IF NOT EXISTS stock_batches (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       item_id INTEGER NOT NULL,
+      brand_sku_id INTEGER NULL,
       location TEXT NOT NULL DEFAULT 'main_store',
       batch_number TEXT NOT NULL,
-      expiry_date TEXT NOT NULL,
+      expiry_date TEXT NULL,
+      initial_qty INTEGER NOT NULL DEFAULT 0,
       qty_on_hand INTEGER NOT NULL DEFAULT 0,
       unit_cost REAL NOT NULL DEFAULT 0,
+      unit_selling_price REAL NOT NULL DEFAULT 0,
+      received_uom TEXT NULL,
+      uom_qty REAL NULL,
       status TEXT NOT NULL DEFAULT 'active',
       block_reason TEXT NULL,
       received_at TEXT NOT NULL DEFAULT (datetime('now')),
-      FOREIGN KEY (item_id) REFERENCES store_items(id)
+      FOREIGN KEY (item_id) REFERENCES store_items(id),
+      FOREIGN KEY (brand_sku_id) REFERENCES inventory_brand_skus(id)
     );
 
     CREATE TABLE IF NOT EXISTS goods_receipts (
@@ -706,10 +767,14 @@ async function initSqliteSchema(db: Database.Database) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       grn_id INTEGER NOT NULL,
       item_id INTEGER NOT NULL,
+      brand_sku_id INTEGER NULL,
       batch_number TEXT NOT NULL,
-      expiry_date TEXT NOT NULL,
+      expiry_date TEXT NULL,
       quantity INTEGER NOT NULL,
       unit_cost REAL NOT NULL,
+      unit_selling_price REAL NOT NULL DEFAULT 0,
+      received_uom TEXT NULL,
+      uom_qty REAL NULL,
       FOREIGN KEY (grn_id) REFERENCES goods_receipts(id),
       FOREIGN KEY (item_id) REFERENCES store_items(id)
     );
@@ -731,10 +796,27 @@ async function initSqliteSchema(db: Database.Database) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       requisition_id INTEGER NOT NULL,
       item_id INTEGER NOT NULL,
+      brand_sku_id INTEGER NULL,
       requested_qty INTEGER NOT NULL,
       issued_qty INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (requisition_id) REFERENCES stock_requisitions(id),
       FOREIGN KEY (item_id) REFERENCES store_items(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS department_consumptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      consumption_number TEXT NOT NULL UNIQUE,
+      location_code TEXT NOT NULL,
+      item_id INTEGER NOT NULL,
+      batch_id INTEGER NULL,
+      quantity INTEGER NOT NULL,
+      unit_cost REAL NOT NULL DEFAULT 0,
+      total_cost REAL NOT NULL DEFAULT 0,
+      consumed_by INTEGER NOT NULL,
+      department_note TEXT NULL,
+      consumed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (item_id) REFERENCES store_items(id),
+      FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
     );
 
     CREATE TABLE IF NOT EXISTS patient_deposits (
@@ -1865,6 +1947,24 @@ async function initSqliteSchema(db: Database.Database) {
   safeAddColumn(db, 'medication_orders', 'discontinue_reason TEXT NULL');
   safeAddColumn(db, 'medication_orders', 'discontinued_by INTEGER NULL');
   safeAddColumn(db, 'medication_orders', 'discontinued_at TEXT NULL');
+  safeAddColumn(db, 'stock_batches', 'brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'stock_batches', 'initial_qty INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'stock_batches', 'unit_selling_price REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'stock_batches', 'received_uom TEXT NULL');
+  safeAddColumn(db, 'stock_batches', 'uom_qty REAL NULL');
+  safeAddColumn(db, 'grn_items', 'brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'grn_items', 'unit_selling_price REAL NOT NULL DEFAULT 0');
+  safeAddColumn(db, 'grn_items', 'received_uom TEXT NULL');
+  safeAddColumn(db, 'grn_items', 'uom_qty REAL NULL');
+  safeAddColumn(db, 'stock_requisition_items', 'brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'prescription_items', 'master_id INTEGER NULL');
+  safeAddColumn(db, 'prescription_items', 'preferred_brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'pharmacy_sale_items', 'brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'pharmacy_sale_items', 'stock_batch_id INTEGER NULL');
+  safeAddColumn(db, 'pharmacy_sale_items', 'brand_name TEXT NULL');
+  safeAddColumn(db, 'pharmacy_dispense_items', 'brand_sku_id INTEGER NULL');
+  safeAddColumn(db, 'pharmacy_dispense_items', 'stock_batch_id INTEGER NULL');
+  safeAddColumn(db, 'pharmacy_dispense_items', 'brand_name TEXT NULL');
   try {
     db.exec('CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id, workflow_stage)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_rx_admission ON prescriptions(admission_id, prescription_type)');
@@ -1872,6 +1972,10 @@ async function initSqliteSchema(db: Database.Database) {
     db.exec('CREATE INDEX IF NOT EXISTS idx_users_employee_id ON users(employee_id)');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_emp_one_account ON users(employee_id) WHERE employee_id IS NOT NULL AND exception_approved = 0');
     db.exec('CREATE INDEX IF NOT EXISTS idx_medicines_barcode ON medicines(barcode)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_inv_brands_master ON inventory_brand_skus(master_id, store_item_id, medicine_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_inv_uom_brand ON inventory_uom_conversions(brand_sku_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_batches_brand ON stock_batches(brand_sku_id, location, status)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_dept_cons_loc ON department_consumptions(location_code, consumed_at)');
     db.exec("UPDATE admissions SET attending_doctor_id = admitting_doctor_id WHERE attending_doctor_id IS NULL");
     db.exec("UPDATE beds SET room_number = 'RM-' || printf('%02d', ((id - 1) / 2) + 1) WHERE room_number IS NULL");
   } catch {
@@ -2224,6 +2328,77 @@ async function initSqliteSchema(db: Database.Database) {
       FROM imaging_orders;
       DROP TABLE imaging_orders;
       ALTER TABLE imaging_orders_migr RENAME TO imaging_orders;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  // Allow stock_batches.expiry_date and grn_items.expiry_date to be NULL for non-medical consumables
+  const sbCols = db.prepare('PRAGMA table_info(stock_batches)').all() as Array<{ name: string; notnull: number }>;
+  const sbExpCol = sbCols.find((c) => c.name === 'expiry_date');
+  if (sbExpCol && sbExpCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE stock_batches_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL,
+        brand_sku_id INTEGER NULL,
+        location TEXT NOT NULL DEFAULT 'main_store',
+        batch_number TEXT NOT NULL,
+        expiry_date TEXT NULL,
+        initial_qty INTEGER NOT NULL DEFAULT 0,
+        qty_on_hand INTEGER NOT NULL DEFAULT 0,
+        unit_cost REAL NOT NULL DEFAULT 0,
+        unit_selling_price REAL NOT NULL DEFAULT 0,
+        received_uom TEXT NULL,
+        uom_qty REAL NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        block_reason TEXT NULL,
+        received_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (item_id) REFERENCES store_items(id),
+        FOREIGN KEY (brand_sku_id) REFERENCES inventory_brand_skus(id)
+      );
+      INSERT INTO stock_batches_migr (
+        id, item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, received_uom, uom_qty, status, block_reason, received_at
+      )
+      SELECT
+        id, item_id, brand_sku_id, location, batch_number, expiry_date, COALESCE(initial_qty, qty_on_hand), qty_on_hand, unit_cost, COALESCE(unit_selling_price, 0), received_uom, uom_qty, status, block_reason, received_at
+      FROM stock_batches;
+      DROP TABLE stock_batches;
+      ALTER TABLE stock_batches_migr RENAME TO stock_batches;
+      CREATE INDEX IF NOT EXISTS idx_batches_fefo ON stock_batches(item_id, location, status, expiry_date);
+      CREATE INDEX IF NOT EXISTS idx_batches_brand ON stock_batches(brand_sku_id, location, status);
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const grnItemCols = db.prepare('PRAGMA table_info(grn_items)').all() as Array<{ name: string; notnull: number }>;
+  const grnExpCol = grnItemCols.find((c) => c.name === 'expiry_date');
+  if (grnExpCol && grnExpCol.notnull === 1) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE grn_items_migr (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        grn_id INTEGER NOT NULL,
+        item_id INTEGER NOT NULL,
+        brand_sku_id INTEGER NULL,
+        batch_number TEXT NOT NULL,
+        expiry_date TEXT NULL,
+        quantity INTEGER NOT NULL,
+        unit_cost REAL NOT NULL,
+        unit_selling_price REAL NOT NULL DEFAULT 0,
+        received_uom TEXT NULL,
+        uom_qty REAL NULL,
+        FOREIGN KEY (grn_id) REFERENCES goods_receipts(id),
+        FOREIGN KEY (item_id) REFERENCES store_items(id)
+      );
+      INSERT INTO grn_items_migr (
+        id, grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, unit_selling_price, received_uom, uom_qty
+      )
+      SELECT
+        id, grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, COALESCE(unit_selling_price, 0), received_uom, uom_qty
+      FROM grn_items;
+      DROP TABLE grn_items;
+      ALTER TABLE grn_items_migr RENAME TO grn_items;
     `);
     db.pragma('foreign_keys = ON');
   }
@@ -2740,6 +2915,7 @@ async function ensureExtraPermissionsAndSeeds() {
     ['PO', 'PO-26-', 100],
     ['RET', 'RET-26-', 100],
     ['RX', 'RX-26-', 100],
+    ['CON', 'CON-26-', 100],
   ];
   for (const [seqKey, prefix, curVal] of extraSeqs) {
     const seqRow = await queryOne('SELECT seq_key FROM sequences WHERE seq_key = ?', [seqKey]);
@@ -3799,6 +3975,349 @@ async function ensureExtraPermissionsAndSeeds() {
       ]);
     }
   });
+
+  await syncLegacyInventoryToThreeTier(allowDemoSeed);
+}
+
+async function syncLegacyInventoryToThreeTier(allowDemoSeed: boolean) {
+  // 1. Ensure multi-store locations exist
+  const locSeeds: Array<[string, string, string, string]> = [
+    ['main_store', 'Main Central Store', 'warehouse', 'Central Warehouse'],
+    ['dispensary', 'Pharmacy Dispensary', 'pharmacy', 'Pharmacy'],
+    ['lab', 'Clinical Laboratory', 'clinical_dept', 'Laboratory'],
+    ['ward', 'Inpatient Ward', 'clinical_dept', 'Inpatient Ward'],
+    ['nursing', 'Nursing & Triage Station', 'clinical_dept', 'Nursing / OPD'],
+    ['dental', 'Dental Unit', 'clinical_dept', 'Dental'],
+    ['emg', 'Emergency & Trauma Bay', 'clinical_dept', 'Emergency'],
+  ];
+  for (const [code, name, lType, dept] of locSeeds) {
+    const exists = await queryOne('SELECT id FROM inventory_locations WHERE code = ?', [code]);
+    if (!exists) {
+      await execute(
+        'INSERT INTO inventory_locations (code, name, location_type, department_name, active) VALUES (?, ?, ?, ?, 1)',
+        [code, name, lType, dept]
+      );
+    }
+  }
+
+  // 2. Ensure every medicines row has a paired store_items row (prevents orphan medicines)
+  const orphanMeds = await query<{
+    id: number;
+    code: string;
+    medicine_name: string | null;
+    generic_name: string;
+    strength: string;
+    form: string;
+    unit_of_measure: string | null;
+    reorder_level: number;
+    purchase_price: number;
+    unit_price: number;
+    stock_qty: number;
+    batch_number: string | null;
+    expiry_date: string | null;
+  }>(
+    `SELECT m.* FROM medicines m
+     LEFT JOIN store_items si ON si.medicine_id = m.id
+     WHERE si.id IS NULL`
+  );
+  for (const m of orphanMeds) {
+    const itemName = m.medicine_name
+      ? `${m.medicine_name} (${m.generic_name} ${m.strength || ''})`.trim()
+      : `${m.generic_name} ${m.strength || ''}`.trim();
+    const existingByCode = await queryOne<{ id: number }>('SELECT id FROM store_items WHERE code = ?', [m.code]);
+    let sId = existingByCode?.id;
+    if (sId) {
+      await execute('UPDATE store_items SET medicine_id = COALESCE(medicine_id, ?) WHERE id = ?', [m.id, sId]);
+    } else {
+      const ins = await execute(
+        'INSERT INTO store_items (code, name, category, unit, medicine_id, reorder_level, unit_cost, selling_price, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+        [
+          m.code,
+          itemName,
+          'medicine',
+          m.unit_of_measure || m.form || 'Unit',
+          m.id,
+          Number(m.reorder_level || 20),
+          Number(m.purchase_price || Number(m.unit_price || 0) * 0.55),
+          Number(m.unit_price || 0),
+        ]
+      );
+      sId = ins.insertId;
+    }
+    if (sId && Number(m.stock_qty || 0) > 0) {
+      const hasBatches = await queryOne('SELECT id FROM stock_batches WHERE item_id = ? LIMIT 1', [sId]);
+      if (!hasBatches) {
+        await execute(
+          `INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+           VALUES (?, 'dispensary', ?, ?, ?, ?, ?, ?, 'active')`,
+          [
+            sId,
+            m.batch_number || `INIT-${m.code}`,
+            m.expiry_date || '2028-12-31',
+            Number(m.stock_qty),
+            Number(m.stock_qty),
+            Number(m.purchase_price || Number(m.unit_price || 0) * 0.55),
+            Number(m.unit_price || 0),
+          ]
+        );
+      }
+    }
+  }
+
+  // 3. Backfill Tier 1 (inventory_item_masters) & Tier 2 (inventory_brand_skus + inventory_uom_conversions) for all store_items
+  const allStoreItems = await query<{
+    id: number;
+    code: string;
+    name: string;
+    category: string;
+    unit: string;
+    medicine_id: number | null;
+    reorder_level: number;
+    unit_cost: number;
+    selling_price: number;
+    active: number;
+    generic_name: string | null;
+    brand_name: string | null;
+    manufacturer: string | null;
+    barcode: string | null;
+    strength: string | null;
+    form: string | null;
+    classification: string | null;
+    med_unit_price: number | null;
+    med_purchase_price: number | null;
+  }>(
+    `SELECT si.*, m.generic_name, m.brand_name, m.manufacturer, m.barcode, m.strength, m.form,
+            m.classification, m.unit_price AS med_unit_price, m.purchase_price AS med_purchase_price
+     FROM store_items si
+     LEFT JOIN medicines m ON m.id = si.medicine_id
+     ORDER BY si.id ASC`
+  );
+
+  for (const si of allStoreItems) {
+    const existingBrand = await queryOne<{ id: number; master_id: number }>(
+      'SELECT id, master_id FROM inventory_brand_skus WHERE store_item_id = ? OR sku_code = ?',
+      [si.id, si.code]
+    );
+    let brandId = existingBrand?.id;
+    let masterId = existingBrand?.master_id;
+
+    if (!brandId) {
+      const isMed = si.category === 'medicine' || Boolean(si.medicine_id);
+      const genName = isMed
+        ? `${si.generic_name || si.name}${si.strength ? ` ${si.strength}` : ''}`.trim()
+        : si.name;
+      const formSpec = isMed ? si.form || si.unit || 'Tablet' : si.unit || 'Unit';
+      const itemType = isMed ? 'medicine' : 'non_medicine';
+      const subCat = isMed
+        ? si.classification === 'otc'
+          ? 'otc'
+          : si.classification === 'controlled'
+            ? 'controlled'
+            : 'prescription'
+        : si.category === 'reagent'
+          ? 'reagent'
+          : 'consumable';
+
+      const matchedMaster = await queryOne<{ id: number }>(
+        'SELECT id FROM inventory_item_masters WHERE LOWER(generic_name) = LOWER(?) AND item_type = ? AND LOWER(dosage_form_or_spec) = LOWER(?) LIMIT 1',
+        [genName, itemType, formSpec]
+      );
+      if (matchedMaster) {
+        masterId = matchedMaster.id;
+      } else {
+        const masterCode = `MST-${si.code}`.slice(0, 32);
+        const dupMaster = await queryOne<{ id: number }>('SELECT id FROM inventory_item_masters WHERE master_code = ?', [masterCode]);
+        if (dupMaster) {
+          masterId = dupMaster.id;
+        } else {
+          const mRes = await execute(
+            `INSERT INTO inventory_item_masters (master_code, generic_name, item_type, sub_category, dosage_form_or_spec, strength, base_uom, reorder_level, requires_expiry, active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              masterCode,
+              genName,
+              itemType,
+              subCat,
+              formSpec,
+              si.strength || null,
+              si.unit || formSpec,
+              Number(si.reorder_level || 20),
+              isMed || si.category === 'reagent' ? 1 : 0,
+              si.active ?? 1,
+            ]
+          );
+          masterId = mRes.insertId;
+        }
+      }
+
+      const brandLabel = si.brand_name || (isMed ? si.name : 'Standard / Clinic Brand');
+      const defCost = Number(si.med_purchase_price || si.unit_cost || 0);
+      const defSell = Number(si.med_unit_price || si.selling_price || 0);
+
+      const bIns = await execute(
+        `INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, barcode, store_item_id, medicine_id, default_unit_cost, default_selling_price, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          masterId,
+          si.code,
+          brandLabel,
+          si.manufacturer || null,
+          si.barcode || null,
+          si.id,
+          si.medicine_id || null,
+          defCost,
+          defSell,
+          si.active ?? 1,
+        ]
+      );
+      brandId = bIns.insertId;
+    }
+
+    // Ensure UoM conversions exist for this brand
+    const uomCount = await queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM inventory_uom_conversions WHERE brand_sku_id = ?', [brandId]);
+    if (Number(uomCount?.cnt || 0) === 0) {
+      const baseUnit = si.unit || 'Unit';
+      await execute(
+        'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 1, 0, 1)',
+        [brandId, baseUnit]
+      );
+      if (['Tablet', 'Capsule'].includes(baseUnit)) {
+        await execute(
+          'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 10, 0, 0)',
+          [brandId, 'Strip (10s)']
+        );
+        await execute(
+          'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 100, 1, 0)',
+          [brandId, 'Box (100s)']
+        );
+      } else if (baseUnit === 'Box') {
+        await execute(
+          'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 10, 1, 0)',
+          [brandId, 'Carton (10 Boxes)']
+        );
+      }
+    }
+
+    // Backfill stock_batches brand_sku_id, unit_selling_price, and initial_qty
+    const defSell = Number(si.med_unit_price || si.selling_price || 0);
+    await execute(
+      `UPDATE stock_batches
+       SET brand_sku_id = COALESCE(brand_sku_id, ?),
+           unit_selling_price = CASE WHEN COALESCE(unit_selling_price, 0) = 0 THEN ? ELSE unit_selling_price END,
+           initial_qty = CASE WHEN COALESCE(initial_qty, 0) = 0 THEN qty_on_hand ELSE initial_qty END
+       WHERE item_id = ?`,
+      [brandId, defSell, si.id]
+    );
+  }
+
+  // 4. Demo multi-brand Amoxicillin & non-expiry consumable + sample departmental consumption (idempotent)
+  if (allowDemoSeed) {
+    const amox2Exists = await queryOne<{ id: number }>('SELECT id FROM medicines WHERE code = ?', ['MED-AMOX-TRM']);
+    if (!amox2Exists) {
+      const amoxMaster = await queryOne<{ id: number }>(
+        "SELECT id FROM inventory_item_masters WHERE LOWER(generic_name) LIKE 'amoxicillin 500mg%' LIMIT 1"
+      );
+      const abxCat = await queryOne<{ id: number }>("SELECT id FROM medicine_categories WHERE name = 'Antibiotics'");
+      const sup2 = await queryOne<{ id: number }>("SELECT id FROM suppliers WHERE code = 'SUP-002'");
+      const expFar = new Date(Date.now() + 260 * 86400000).toISOString().slice(0, 10);
+      const expMid = new Date(Date.now() + 140 * 86400000).toISOString().slice(0, 10);
+
+      const m2 = await execute(
+        `INSERT INTO medicines (
+          code, medicine_name, generic_name, brand_name, category_id, category, strength, form,
+          barcode, manufacturer, unit_of_measure, purchase_price, unit_price, stock_qty,
+          reorder_level, max_stock_level, supplier_id, storage_location, classification,
+          prescription_required, active, status, batch_number, expiry_date
+        ) VALUES ('MED-AMOX-TRM', 'Trimox 500mg', 'Amoxicillin', 'Trimox', ?, 'Antibiotics', '500mg', 'Capsule',
+                  '890100100199', 'Teva Pharmaceuticals', 'Capsule', 5.40, 10.50, 45, 25, 500, ?, 'Shelf A-2', 'prescription_only', 1, 1, 'active', 'BCH-TRM-801', ?)`,
+        [abxCat?.id ?? null, sup2?.id ?? null, expFar]
+      );
+      const si2 = await execute(
+        "INSERT INTO store_items (code, name, category, unit, medicine_id, reorder_level, unit_cost, selling_price, active) VALUES ('MED-AMOX-TRM', 'Trimox 500mg (Amoxicillin)', 'medicine', 'Capsule', ?, 25, 5.40, 10.50, 1)",
+        [m2.insertId]
+      );
+      let mId = amoxMaster?.id;
+      if (!mId) {
+        const mIns = await execute(
+          "INSERT INTO inventory_item_masters (master_code, generic_name, item_type, sub_category, dosage_form_or_spec, strength, base_uom, reorder_level, requires_expiry, active) VALUES ('MST-AMOX-500', 'Amoxicillin 500mg', 'medicine', 'prescription', 'Capsule', '500mg', 'Capsule', 25, 1, 1)"
+        );
+        mId = mIns.insertId;
+      }
+      const b2 = await execute(
+        `INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, barcode, store_item_id, medicine_id, default_unit_cost, default_selling_price, active)
+         VALUES (?, 'MED-AMOX-TRM', 'Trimox', 'Teva Pharmaceuticals', '890100100199', ?, ?, 5.40, 10.50, 1)`,
+        [mId, si2.insertId, m2.insertId]
+      );
+      await execute(
+        "INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, 'Capsule', 1, 0, 1), (?, 'Strip (10s)', 10, 0, 0), (?, 'Box (100s)', 100, 1, 0)",
+        [b2.insertId, b2.insertId, b2.insertId]
+      );
+      await execute(
+        `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+         VALUES (?, ?, 'dispensary', 'BCH-TRM-801', ?, 45, 45, 5.40, 10.50, 'active')`,
+        [si2.insertId, b2.insertId, expFar]
+      );
+      await execute(
+        `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+         VALUES (?, ?, 'main_store', 'BCH-TRM-MS2', ?, 200, 200, 5.10, 10.50, 'active')`,
+        [si2.insertId, b2.insertId, expFar]
+      );
+
+      // Also add a newer higher-priced batch of Amoxil 500mg so batch-level independent pricing is immediately testable
+      const amox1Si = await queryOne<{ id: number }>('SELECT id FROM store_items WHERE code = ?', ['MED-AMOX']);
+      const amox1Br = await queryOne<{ id: number }>('SELECT id FROM inventory_brand_skus WHERE sku_code = ?', ['MED-AMOX']);
+      if (amox1Si && amox1Br) {
+        await execute(
+          `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+           VALUES (?, ?, 'dispensary', 'BCH-AMX-NEW', ?, 60, 60, 7.60, 14.00, 'active')`,
+          [amox1Si.id, amox1Br.id, expMid]
+        );
+      }
+    }
+
+    const cottonExists = await queryOne<{ id: number }>('SELECT id FROM store_items WHERE code = ?', ['CON-COTTON']);
+    if (!cottonExists) {
+      const mRes = await execute(
+        "INSERT INTO inventory_item_masters (master_code, generic_name, item_type, sub_category, dosage_form_or_spec, base_uom, reorder_level, requires_expiry, active) VALUES ('MST-CON-COTTON', 'Absorbent Surgical Cotton Roll (500g)', 'non_medicine', 'consumable', '500g Roll', 'Roll', 15, 0, 1)"
+      );
+      const siRes = await execute(
+        "INSERT INTO store_items (code, name, category, unit, reorder_level, unit_cost, selling_price, active) VALUES ('CON-COTTON', 'Absorbent Surgical Cotton Roll (500g)', 'consumable', 'Roll', 15, 3.20, 0, 1)"
+      );
+      const bRes = await execute(
+        "INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, store_item_id, default_unit_cost, default_selling_price, active) VALUES (?, 'CON-COTTON', 'MediSoft Care', 'MediSoft Medical Supplies', ?, 3.20, 0, 1)",
+        [mRes.insertId, siRes.insertId]
+      );
+      await execute(
+        "INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, 'Roll', 1, 0, 1), (?, 'Bale (12 Rolls)', 12, 1, 0)",
+        [bRes.insertId, bRes.insertId]
+      );
+      await execute(
+        `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+         VALUES (?, ?, 'main_store', 'LOT-CTN-401', NULL, 48, 48, 3.20, 0, 'active')`,
+        [siRes.insertId, bRes.insertId]
+      );
+      const nursingBatch = await execute(
+        `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+         VALUES (?, ?, 'nursing', 'LOT-CTN-401', NULL, 12, 9, 3.20, 0, 'active')`,
+        [siRes.insertId, bRes.insertId]
+      );
+      const nurUser = await queryOne<{ id: number }>("SELECT id FROM users WHERE email = 'nur@clinic360.local'");
+      if (nurUser) {
+        await execute(
+          `INSERT INTO department_consumptions (consumption_number, location_code, item_id, batch_id, quantity, unit_cost, total_cost, consumed_by, department_note)
+           VALUES ('CON-26-000010', 'nursing', ?, ?, 3, 3.20, 9.60, ?, 'OPD dressing & triage wound care station')`,
+          [siRes.insertId, nursingBatch.insertId, nurUser.id]
+        );
+      }
+    }
+
+    // Backfill prescription_items.master_id where missing
+    await execute(
+      `UPDATE prescription_items
+       SET master_id = (SELECT master_id FROM inventory_brand_skus WHERE medicine_id = prescription_items.medicine_id LIMIT 1)
+       WHERE master_id IS NULL`
+    );
+  }
 }
 
 async function seedInitialData() {

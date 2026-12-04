@@ -544,6 +544,33 @@ CREATE TABLE IF NOT EXISTS medication_administrations (
   FOREIGN KEY (admission_id) REFERENCES admissions(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS inventory_locations (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  code VARCHAR(40) NOT NULL UNIQUE,
+  name VARCHAR(120) NOT NULL,
+  location_type VARCHAR(30) NOT NULL DEFAULT 'clinical_dept',
+  department_name VARCHAR(120) NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS inventory_item_masters (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  master_code VARCHAR(32) NOT NULL UNIQUE,
+  generic_name VARCHAR(160) NOT NULL,
+  item_type ENUM('medicine','non_medicine') NOT NULL DEFAULT 'medicine',
+  sub_category VARCHAR(40) NOT NULL DEFAULT 'prescription',
+  dosage_form_or_spec VARCHAR(80) NOT NULL DEFAULT 'Unit',
+  strength VARCHAR(60) NULL,
+  base_uom VARCHAR(40) NOT NULL DEFAULT 'Unit',
+  reorder_level INT NOT NULL DEFAULT 25,
+  requires_expiry TINYINT(1) NOT NULL DEFAULT 1,
+  notes VARCHAR(255) NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS store_items (
   id INT AUTO_INCREMENT PRIMARY KEY,
   code VARCHAR(32) NOT NULL UNIQUE,
@@ -558,18 +585,53 @@ CREATE TABLE IF NOT EXISTS store_items (
   FOREIGN KEY (medicine_id) REFERENCES medicines(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS inventory_brand_skus (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  master_id INT NOT NULL,
+  sku_code VARCHAR(40) NOT NULL UNIQUE,
+  brand_name VARCHAR(140) NOT NULL,
+  manufacturer VARCHAR(140) NULL,
+  barcode VARCHAR(60) NULL,
+  store_item_id INT NULL,
+  medicine_id INT NULL,
+  default_unit_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  default_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_inv_brands_master (master_id, store_item_id, medicine_id),
+  FOREIGN KEY (master_id) REFERENCES inventory_item_masters(id),
+  FOREIGN KEY (store_item_id) REFERENCES store_items(id),
+  FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS inventory_uom_conversions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  brand_sku_id INT NOT NULL,
+  uom_name VARCHAR(60) NOT NULL,
+  conversion_to_base INT NOT NULL DEFAULT 1,
+  is_purchase_default TINYINT(1) NOT NULL DEFAULT 0,
+  is_dispense_default TINYINT(1) NOT NULL DEFAULT 0,
+  FOREIGN KEY (brand_sku_id) REFERENCES inventory_brand_skus(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS stock_batches (
   id INT AUTO_INCREMENT PRIMARY KEY,
   item_id INT NOT NULL,
-  location ENUM('main_store','dispensary','lab','ward') NOT NULL DEFAULT 'main_store',
+  brand_sku_id INT NULL,
+  location VARCHAR(40) NOT NULL DEFAULT 'main_store',
   batch_number VARCHAR(60) NOT NULL,
-  expiry_date DATE NOT NULL,
+  expiry_date DATE NULL,
+  initial_qty INT NOT NULL DEFAULT 0,
   qty_on_hand INT NOT NULL DEFAULT 0,
   unit_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  unit_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  received_uom VARCHAR(60) NULL,
+  uom_qty DECIMAL(12,2) NULL,
   status ENUM('active','blocked_expired','depleted') NOT NULL DEFAULT 'active',
   block_reason VARCHAR(255) NULL,
   received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_batches_fefo (item_id, location, status, expiry_date),
+  INDEX idx_batches_brand (brand_sku_id, location, status),
   FOREIGN KEY (item_id) REFERENCES store_items(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -588,10 +650,14 @@ CREATE TABLE IF NOT EXISTS grn_items (
   id INT AUTO_INCREMENT PRIMARY KEY,
   grn_id INT NOT NULL,
   item_id INT NOT NULL,
+  brand_sku_id INT NULL,
   batch_number VARCHAR(60) NOT NULL,
-  expiry_date DATE NOT NULL,
+  expiry_date DATE NULL,
   quantity INT NOT NULL,
   unit_cost DECIMAL(12,2) NOT NULL,
+  unit_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  received_uom VARCHAR(60) NULL,
+  uom_qty DECIMAL(12,2) NULL,
   FOREIGN KEY (grn_id) REFERENCES goods_receipts(id),
   FOREIGN KEY (item_id) REFERENCES store_items(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -599,9 +665,9 @@ CREATE TABLE IF NOT EXISTS grn_items (
 CREATE TABLE IF NOT EXISTS stock_requisitions (
   id INT AUTO_INCREMENT PRIMARY KEY,
   req_number VARCHAR(32) NOT NULL UNIQUE,
-  from_location ENUM('main_store') NOT NULL DEFAULT 'main_store',
-  to_location ENUM('dispensary','lab','ward') NOT NULL DEFAULT 'dispensary',
-  status ENUM('pending','issued','rejected') NOT NULL DEFAULT 'pending',
+  from_location VARCHAR(40) NOT NULL DEFAULT 'main_store',
+  to_location VARCHAR(40) NOT NULL DEFAULT 'dispensary',
+  status ENUM('pending','issued','rejected','cancelled') NOT NULL DEFAULT 'pending',
   notes VARCHAR(255) NULL,
   requested_by INT NOT NULL,
   issued_by INT NULL,
@@ -613,10 +679,27 @@ CREATE TABLE IF NOT EXISTS stock_requisition_items (
   id INT AUTO_INCREMENT PRIMARY KEY,
   requisition_id INT NOT NULL,
   item_id INT NOT NULL,
+  brand_sku_id INT NULL,
   requested_qty INT NOT NULL,
   issued_qty INT NOT NULL DEFAULT 0,
   FOREIGN KEY (requisition_id) REFERENCES stock_requisitions(id),
   FOREIGN KEY (item_id) REFERENCES store_items(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS department_consumptions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  consumption_number VARCHAR(32) NOT NULL UNIQUE,
+  location_code VARCHAR(40) NOT NULL,
+  item_id INT NOT NULL,
+  batch_id INT NULL,
+  quantity INT NOT NULL,
+  unit_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  total_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  consumed_by INT NOT NULL,
+  department_note VARCHAR(255) NULL,
+  consumed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (item_id) REFERENCES store_items(id),
+  FOREIGN KEY (batch_id) REFERENCES stock_batches(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS patient_deposits (
@@ -1467,6 +1550,9 @@ CREATE TABLE IF NOT EXISTS pharmacy_sale_items (
   sale_id INT NOT NULL,
   prescription_item_id INT NULL,
   medicine_id INT NOT NULL,
+  brand_sku_id INT NULL,
+  stock_batch_id INT NULL,
+  brand_name VARCHAR(140) NULL,
   medicine_name VARCHAR(160) NOT NULL,
   generic_name VARCHAR(160) NOT NULL,
   code VARCHAR(32) NOT NULL,
@@ -1513,6 +1599,9 @@ CREATE TABLE IF NOT EXISTS pharmacy_dispense_items (
   sale_item_id INT NULL,
   prescription_item_id INT NULL,
   medicine_id INT NOT NULL,
+  brand_sku_id INT NULL,
+  stock_batch_id INT NULL,
+  brand_name VARCHAR(140) NULL,
   medicine_name VARCHAR(160) NOT NULL,
   generic_name VARCHAR(160) NOT NULL,
   prescribed_qty INT NOT NULL DEFAULT 0,

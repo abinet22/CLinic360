@@ -600,18 +600,19 @@ async function closeVisit(opts: {
 
 async function syncMedicineFromBatches(medicineId: number) {
   const today = await getClinicToday();
-  const batches = await query<{ qty_on_hand: number; batch_number: string; expiry_date: string }>(
+  const batches = await query<{ qty_on_hand: number; batch_number: string; expiry_date: string | null }>(
     `SELECT sb.qty_on_hand, sb.batch_number, sb.expiry_date
      FROM stock_batches sb
      INNER JOIN store_items si ON si.id = sb.item_id
-     WHERE si.medicine_id = ? AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0 AND sb.expiry_date >= ?
-     ORDER BY sb.expiry_date ASC, sb.id ASC`,
+     WHERE si.medicine_id = ? AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0
+       AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)
+     ORDER BY COALESCE(sb.expiry_date, '9999-12-31') ASC, sb.id ASC`,
     [medicineId, today]
   );
   const totalQty = batches.reduce((s, b) => s + Number(b.qty_on_hand || 0), 0);
   const earliest = batches[0];
   if (earliest) {
-    await execute('UPDATE medicines SET stock_qty = ?, batch_number = ?, expiry_date = ? WHERE id = ?', [
+    await execute('UPDATE medicines SET stock_qty = ?, batch_number = ?, expiry_date = COALESCE(?, expiry_date) WHERE id = ?', [
       totalQty,
       earliest.batch_number,
       earliest.expiry_date,
@@ -2487,17 +2488,29 @@ router.get('/catalog/medicines', requireAuth, async (req: AuthRequest, res: Resp
   const today = await getClinicToday();
   const medicines = await query<Record<string, unknown>>(
     `SELECT m.*,
+            ib.id AS brand_sku_id,
+            ib.master_id,
             COALESCE(
               (SELECT SUM(sb.qty_on_hand)
                FROM store_items si
                INNER JOIN stock_batches sb ON sb.item_id = si.id
-               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0 AND sb.expiry_date >= ?),
+               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)),
               m.stock_qty
-            ) AS dispensary_stock_qty
+            ) AS dispensary_stock_qty,
+            COALESCE(
+              (SELECT SUM(sb.qty_on_hand)
+               FROM store_items si
+               INNER JOIN stock_batches sb ON sb.item_id = si.id
+               WHERE si.medicine_id = m.id AND sb.location = 'main_store' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)),
+              0
+            ) AS main_store_stock_qty
      FROM medicines m
+     LEFT JOIN inventory_brand_skus ib ON ib.medicine_id = m.id
      ${whereSql}
      ORDER BY m.generic_name ASC, m.strength ASC`,
-    [today, ...params]
+    [today, today, ...params]
   );
   res.json({ medicines });
 });
@@ -2508,19 +2521,31 @@ router.get('/medicines/search', requireAuth, async (req: AuthRequest, res: Respo
   const like = `%${qRaw}%`;
   const medicines = await query<Record<string, unknown>>(
     `SELECT m.*,
+            ib.id AS brand_sku_id,
+            ib.master_id,
             COALESCE(
               (SELECT SUM(sb.qty_on_hand)
                FROM store_items si
                INNER JOIN stock_batches sb ON sb.item_id = si.id
-               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0 AND sb.expiry_date >= ?),
+               WHERE si.medicine_id = m.id AND sb.location = 'dispensary' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)),
               m.stock_qty
-            ) AS dispensary_stock_qty
+            ) AS dispensary_stock_qty,
+            COALESCE(
+              (SELECT SUM(sb.qty_on_hand)
+               FROM store_items si
+               INNER JOIN stock_batches sb ON sb.item_id = si.id
+               WHERE si.medicine_id = m.id AND sb.location = 'main_store' AND sb.status = 'active' AND sb.qty_on_hand > 0
+                 AND (sb.expiry_date IS NULL OR sb.expiry_date >= ?)),
+              0
+            ) AS main_store_stock_qty
      FROM medicines m
+     LEFT JOIN inventory_brand_skus ib ON ib.medicine_id = m.id
      WHERE m.active = 1 AND COALESCE(m.status, 'active') = 'active'
        ${qRaw ? 'AND (m.generic_name LIKE ? OR m.medicine_name LIKE ? OR m.brand_name LIKE ? OR m.code LIKE ? OR m.strength LIKE ? OR m.form LIKE ?)' : ''}
      ORDER BY m.generic_name ASC, m.strength ASC
      LIMIT 60`,
-    qRaw ? [today, like, like, like, like, like, like] : [today]
+    qRaw ? [today, today, like, like, like, like, like, like] : [today, today]
   );
   res.json({ medicines });
 });
@@ -6122,14 +6147,19 @@ async function createStructuredPrescription(params: {
       const stopReviewAt = it.stop_review_at ? String(it.stop_review_at).trim() : null;
       const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(med.unit_price || 0);
 
+      const brandMaster = await queryOne<{ master_id: number }>(
+        'SELECT master_id FROM inventory_brand_skus WHERE medicine_id = ? LIMIT 1',
+        [med.id]
+      );
       await execute(
         `INSERT INTO prescription_items (
-          prescription_id, medicine_id, dosage, frequency, duration_days, quantity, selected_qty,
+          prescription_id, medicine_id, master_id, dosage, frequency, duration_days, quantity, selected_qty,
           external_qty, unit_price, route, instructions, start_at, prn_condition, stop_review_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
         [
           rxRes.insertId,
           med.id,
+          brandMaster?.master_id ?? null,
           dose,
           freq,
           dur,
@@ -6347,14 +6377,19 @@ router.put(
         const med = medMap.get(Number(it.medicine_id))!;
         const qty = Math.max(1, Math.floor(Number(it.quantity)));
         const unitPrice = patient?.patient_type === 'exempt' ? 0 : Number(med.unit_price || 0);
+        const brandMaster = await queryOne<{ master_id: number }>(
+          'SELECT master_id FROM inventory_brand_skus WHERE medicine_id = ? LIMIT 1',
+          [med.id]
+        );
         await execute(
           `INSERT INTO prescription_items (
-            prescription_id, medicine_id, dosage, frequency, duration_days, quantity, selected_qty,
+            prescription_id, medicine_id, master_id, dosage, frequency, duration_days, quantity, selected_qty,
             external_qty, unit_price, route, instructions, start_at, prn_condition, stop_review_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
           [
             rxId,
             med.id,
+            brandMaster?.master_id ?? null,
             String(it.dosage).trim(),
             String(it.frequency).trim(),
             Math.max(1, Math.floor(Number(it.duration_days || 5))),
@@ -7554,64 +7589,165 @@ router.get('/imaging/orders/:id/report', requireAuth, requirePermission('imaging
 router.use('/pharmacy', createPharmacyRouter(pharmacyDeps));
 
 // ---------------------------------------------------------------------------
-// STORE & FEFO INVENTORY (Main Store, GRN, Requisitions, Expiry Quarantine)
+// STORE & 3-TIER FEFO INVENTORY (Masters, Brands, GRN, Transfers, Consumption, Reports)
 // ---------------------------------------------------------------------------
 router.get('/store/overview', requireAuth, requirePermission('store.item.read'), async (_req, res) => {
   const today = await getClinicToday();
   const in30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+  const in60 = new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10);
   const in90 = new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10);
 
-  const [items, batches, grns, requisitions, reqItems] = await Promise.all([
-    query<Record<string, unknown>>('SELECT * FROM store_items WHERE active = 1 ORDER BY category, name'),
+  const [locations, masters, brands, uoms, items, batches, grns, requisitions, reqItems, consumptions] = await Promise.all([
+    query<Record<string, unknown>>('SELECT * FROM inventory_locations WHERE active = 1 ORDER BY id ASC'),
+    query<Record<string, unknown>>('SELECT * FROM inventory_item_masters WHERE active = 1 ORDER BY item_type, generic_name'),
     query<Record<string, unknown>>(
-      `SELECT sb.*, si.code AS item_code, si.name AS item_name, si.unit, si.category
+      `SELECT ib.*, im.generic_name, im.item_type, im.sub_category, im.dosage_form_or_spec, im.strength, im.base_uom, im.requires_expiry, im.reorder_level
+       FROM inventory_brand_skus ib
+       INNER JOIN inventory_item_masters im ON im.id = ib.master_id
+       WHERE ib.active = 1
+       ORDER BY im.generic_name ASC, ib.brand_name ASC`
+    ),
+    query<Record<string, unknown>>('SELECT * FROM inventory_uom_conversions ORDER BY brand_sku_id ASC, conversion_to_base ASC'),
+    query<Record<string, unknown>>(
+      `SELECT si.*,
+              ib.id AS brand_sku_id, ib.brand_name, ib.manufacturer, ib.barcode, ib.master_id,
+              im.master_code, im.generic_name, im.item_type, im.sub_category, im.dosage_form_or_spec,
+              im.base_uom, COALESCE(im.requires_expiry, CASE WHEN si.category = 'consumable' THEN 0 ELSE 1 END) AS requires_expiry
+       FROM store_items si
+       LEFT JOIN inventory_brand_skus ib ON ib.store_item_id = si.id
+       LEFT JOIN inventory_item_masters im ON im.id = ib.master_id
+       WHERE si.active = 1
+       ORDER BY si.category, si.name`
+    ),
+    query<Record<string, unknown>>(
+      `SELECT sb.*, si.code AS item_code, si.name AS item_name, si.unit, si.category,
+              ib.brand_name, ib.manufacturer, ib.master_id,
+              im.generic_name, im.item_type, COALESCE(im.requires_expiry, 1) AS requires_expiry,
+              CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(ib.default_selling_price, si.selling_price, 0) END AS effective_selling_price
        FROM stock_batches sb
        INNER JOIN store_items si ON si.id = sb.item_id
+       LEFT JOIN inventory_brand_skus ib ON ib.id = sb.brand_sku_id
+       LEFT JOIN inventory_item_masters im ON im.id = ib.master_id
        WHERE sb.qty_on_hand > 0 OR sb.status = 'blocked_expired'
-       ORDER BY sb.expiry_date ASC, sb.id ASC`
+       ORDER BY CASE WHEN sb.expiry_date IS NULL THEN 1 ELSE 0 END, sb.expiry_date ASC, sb.id ASC`
     ),
     query<Record<string, unknown>>(
       `SELECT gr.*, u.full_name AS received_by_name
        FROM goods_receipts gr
        LEFT JOIN users u ON u.id = gr.received_by
-       ORDER BY gr.id DESC LIMIT 30`
+       ORDER BY gr.id DESC LIMIT 40`
     ),
     query<Record<string, unknown>>(
       `SELECT sr.*, u1.full_name AS requested_by_name, u2.full_name AS issued_by_name
        FROM stock_requisitions sr
        LEFT JOIN users u1 ON u1.id = sr.requested_by
        LEFT JOIN users u2 ON u2.id = sr.issued_by
-       ORDER BY sr.id DESC LIMIT 40`
+       ORDER BY sr.id DESC LIMIT 50`
     ),
     query<Record<string, unknown>>(
       `SELECT sri.*, si.code AS item_code, si.name AS item_name, si.unit
        FROM stock_requisition_items sri
        INNER JOIN store_items si ON si.id = sri.item_id`
     ),
+    query<Record<string, unknown>>(
+      `SELECT dc.*, si.code AS item_code, si.name AS item_name, si.unit, si.category,
+              sb.batch_number, u.full_name AS consumed_by_name, il.name AS location_name
+       FROM department_consumptions dc
+       INNER JOIN store_items si ON si.id = dc.item_id
+       LEFT JOIN stock_batches sb ON sb.id = dc.batch_id
+       LEFT JOIN users u ON u.id = dc.consumed_by
+       LEFT JOIN inventory_locations il ON il.code = dc.location_code
+       ORDER BY dc.id DESC LIMIT 60`
+    ),
   ]);
 
-  const batchSummaryByItem = new Map<number, { main: number; disp: number; lab: number; earliest: string | null }>();
+  const uomByBrand = new Map<number, Record<string, unknown>[]>();
+  for (const u of uoms) {
+    const bId = Number(u.brand_sku_id);
+    if (!uomByBrand.has(bId)) uomByBrand.set(bId, []);
+    uomByBrand.get(bId)!.push(u);
+  }
+  for (const b of brands) {
+    b.uoms = uomByBrand.get(Number(b.id)) || [];
+  }
+
+  const batchSummaryByItem = new Map<
+    number,
+    {
+      main: number;
+      disp: number;
+      lab: number;
+      ward: number;
+      nursing: number;
+      dental: number;
+      emg: number;
+      other: number;
+      byLoc: Record<string, number>;
+      earliest: string | null;
+    }
+  >();
+
   for (const b of batches) {
     if (b.status !== 'active' || Number(b.qty_on_hand) <= 0) continue;
     const itemId = Number(b.item_id);
     if (!batchSummaryByItem.has(itemId)) {
-      batchSummaryByItem.set(itemId, { main: 0, disp: 0, lab: 0, earliest: null });
+      batchSummaryByItem.set(itemId, {
+        main: 0,
+        disp: 0,
+        lab: 0,
+        ward: 0,
+        nursing: 0,
+        dental: 0,
+        emg: 0,
+        other: 0,
+        byLoc: {},
+        earliest: null,
+      });
     }
     const entry = batchSummaryByItem.get(itemId)!;
-    if (b.location === 'main_store') entry.main += Number(b.qty_on_hand);
-    if (b.location === 'dispensary') entry.disp += Number(b.qty_on_hand);
-    if (b.location === 'lab') entry.lab += Number(b.qty_on_hand);
-    const exp = String(b.expiry_date);
-    if (!entry.earliest || exp < entry.earliest) entry.earliest = exp;
+    const loc = String(b.location || 'main_store');
+    const q = Number(b.qty_on_hand);
+    entry.byLoc[loc] = (entry.byLoc[loc] || 0) + q;
+    if (loc === 'main_store') entry.main += q;
+    else if (loc === 'dispensary') entry.disp += q;
+    else if (loc === 'lab') entry.lab += q;
+    else if (loc === 'ward') entry.ward += q;
+    else if (loc === 'nursing') entry.nursing += q;
+    else if (loc === 'dental') entry.dental += q;
+    else if (loc === 'emg') entry.emg += q;
+    else entry.other += q;
+
+    if (b.expiry_date) {
+      const exp = String(b.expiry_date);
+      if (!entry.earliest || exp < entry.earliest) entry.earliest = exp;
+    }
   }
 
   for (const it of items) {
-    const s = batchSummaryByItem.get(Number(it.id)) || { main: 0, disp: 0, lab: 0, earliest: null };
+    const s = batchSummaryByItem.get(Number(it.id)) || {
+      main: 0,
+      disp: 0,
+      lab: 0,
+      ward: 0,
+      nursing: 0,
+      dental: 0,
+      emg: 0,
+      other: 0,
+      byLoc: {},
+      earliest: null,
+    };
     it.main_store_qty = s.main;
     it.dispensary_qty = s.disp;
     it.lab_qty = s.lab;
-    it.total_qty = s.main + s.disp + s.lab;
+    it.ward_qty = s.ward;
+    it.nursing_qty = s.nursing;
+    it.dental_qty = s.dental;
+    it.emg_qty = s.emg;
+    it.other_dept_qty = s.other;
+    it.location_qtys = s.byLoc;
+    it.total_qty = s.main + s.disp + s.lab + s.ward + s.nursing + s.dental + s.emg + s.other;
     it.earliest_expiry = s.earliest;
+    it.uoms = it.brand_sku_id ? uomByBrand.get(Number(it.brand_sku_id)) || [] : [];
   }
 
   const reqItemMap = new Map<number, Record<string, unknown>[]>();
@@ -7625,44 +7761,475 @@ router.get('/store/overview', requireAuth, requirePermission('store.item.read'),
   }
 
   const expiryAlerts = batches
-    .filter((b) => b.status === 'active' && Number(b.qty_on_hand) > 0 && String(b.expiry_date) <= in90)
-    .map((b) => ({
-      ...b,
-      alert_band: String(b.expiry_date) < today ? 'expired' : String(b.expiry_date) <= in30 ? 'critical_30d' : 'warning_90d',
-    }));
+    .filter((b) => b.status === 'active' && Number(b.qty_on_hand) > 0 && b.expiry_date && String(b.expiry_date) <= in90)
+    .map((b) => {
+      const exp = String(b.expiry_date);
+      const alert_band =
+        exp < today ? 'expired' : exp <= in30 ? 'critical_30d' : exp <= in60 ? 'warning_60d' : 'watch_90d';
+      return {
+        ...b,
+        alert_band,
+      };
+    });
 
-  res.json({ items, batches, grns, requisitions, expiryAlerts });
+  res.json({ locations, masters, brands, items, batches, grns, requisitions, consumptions, expiryAlerts });
 });
 
-router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), async (req: AuthRequest, res: Response) => {
-  const { supplier_name, invoice_ref, notes, item_id, batch_number, expiry_date, quantity, unit_cost } = req.body || {};
-  const qty = Number(quantity || 0);
-  const cost = Number(unit_cost || 0);
-  if (!supplier_name?.trim() || !item_id || !batch_number?.trim() || !expiry_date || qty <= 0) {
-    return res.status(400).json({ error: 'Supplier, item, batch number, expiry date, and positive quantity are required.' });
+router.get('/inventory/locations', requireAuth, async (_req, res) => {
+  const locations = await query('SELECT * FROM inventory_locations WHERE active = 1 ORDER BY id ASC');
+  res.json({ locations });
+});
+
+router.get('/inventory/masters', requireAuth, requirePermission('store.item.read', 'pharmacy.prescription.read'), async (_req, res) => {
+  const [masters, brands, uoms, stockRows] = await Promise.all([
+    query<Record<string, unknown>>('SELECT * FROM inventory_item_masters WHERE active = 1 ORDER BY item_type, generic_name'),
+    query<Record<string, unknown>>('SELECT * FROM inventory_brand_skus WHERE active = 1 ORDER BY brand_name ASC'),
+    query<Record<string, unknown>>('SELECT * FROM inventory_uom_conversions ORDER BY conversion_to_base ASC'),
+    query<{ brand_sku_id: number; location: string; qty: number }>(
+      `SELECT brand_sku_id, location, SUM(qty_on_hand) AS qty
+       FROM stock_batches
+       WHERE status = 'active' AND qty_on_hand > 0 AND brand_sku_id IS NOT NULL
+       GROUP BY brand_sku_id, location`
+    ),
+  ]);
+
+  const uomMap = new Map<number, Record<string, unknown>[]>();
+  for (const u of uoms) {
+    const k = Number(u.brand_sku_id);
+    if (!uomMap.has(k)) uomMap.set(k, []);
+    uomMap.get(k)!.push(u);
   }
+  const stockMap = new Map<number, Record<string, number>>();
+  for (const s of stockRows) {
+    const k = Number(s.brand_sku_id);
+    if (!stockMap.has(k)) stockMap.set(k, {});
+    stockMap.get(k)![s.location] = Number(s.qty || 0);
+  }
+  const brandsByMaster = new Map<number, Record<string, unknown>[]>();
+  for (const b of brands) {
+    const bId = Number(b.id);
+    b.uoms = uomMap.get(bId) || [];
+    b.location_stock = stockMap.get(bId) || {};
+    const mId = Number(b.master_id);
+    if (!brandsByMaster.has(mId)) brandsByMaster.set(mId, []);
+    brandsByMaster.get(mId)!.push(b);
+  }
+  for (const m of masters) {
+    m.brands = brandsByMaster.get(Number(m.id)) || [];
+  }
+  res.json({ masters });
+});
+
+router.post(
+  '/inventory/masters',
+  requireAuth,
+  requirePermission('store.grn.create', 'pharmacy.medicine.manage', 'catalog.manage'),
+  async (req: AuthRequest, res: Response) => {
+    const b = req.body || {};
+    const itemType = b.item_type === 'non_medicine' ? 'non_medicine' : 'medicine';
+    const genericName = String(b.generic_name || '').trim();
+    const brandName = String(b.brand_name || '').trim();
+    const skuCode = String(b.sku_code || '').trim().toUpperCase();
+    if (!genericName || !brandName || !skuCode) {
+      return res.status(400).json({ error: 'Generic name, brand name, and SKU code are required.' });
+    }
+
+    const dosageSpec = String(b.dosage_form_or_spec || b.base_uom || (itemType === 'medicine' ? 'Tablet' : 'Piece')).trim();
+    const baseUom = String(b.base_uom || dosageSpec).trim();
+    const strength = String(b.strength || '').trim();
+    const subCategory = String(
+      b.sub_category || (itemType === 'medicine' ? 'prescription' : 'consumable')
+    ).trim();
+    const reorderLevel = Math.max(0, Math.floor(Number(b.reorder_level ?? 20)));
+    const requiresExpiry = b.requires_expiry !== undefined ? (b.requires_expiry ? 1 : 0) : itemType === 'medicine' ? 1 : 0;
+    const defaultCost = Math.max(0, Number(b.default_unit_cost || 0));
+    const defaultSell = Math.max(0, Number(b.default_selling_price || 0));
+
+    const result = await withTransaction(async () => {
+      const dupSku = await queryOne('SELECT id FROM inventory_brand_skus WHERE sku_code = ?', [skuCode]);
+      const dupStore = await queryOne('SELECT id FROM store_items WHERE code = ?', [skuCode]);
+      if (dupSku || dupStore) {
+        return { ok: false as const, error: `SKU / item code '${skuCode}' already exists.`, httpStatus: 409 };
+      }
+
+      let masterId = b.existing_master_id ? Number(b.existing_master_id) : 0;
+      if (masterId > 0) {
+        const existingMaster = await queryOne<{ id: number }>('SELECT id FROM inventory_item_masters WHERE id = ?', [masterId]);
+        if (!existingMaster) return { ok: false as const, error: 'Selected generic master not found.', httpStatus: 404 };
+      } else {
+        const masterCode = String(b.master_code || `MST-${skuCode}`).trim().toUpperCase().slice(0, 32);
+        const dupMaster = await queryOne<{ id: number }>('SELECT id FROM inventory_item_masters WHERE master_code = ?', [masterCode]);
+        if (dupMaster) {
+          masterId = dupMaster.id;
+        } else {
+          const fullGeneric = strength && !genericName.toLowerCase().includes(strength.toLowerCase())
+            ? `${genericName} ${strength}`.trim()
+            : genericName;
+          const mIns = await execute(
+            `INSERT INTO inventory_item_masters (master_code, generic_name, item_type, sub_category, dosage_form_or_spec, strength, base_uom, reorder_level, requires_expiry, notes, active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [masterCode, fullGeneric, itemType, subCategory, dosageSpec, strength || null, baseUom, reorderLevel, requiresExpiry, b.notes || null]
+          );
+          masterId = mIns.insertId;
+        }
+      }
+
+      let medicineId: number | null = null;
+      if (itemType === 'medicine') {
+        const dupMed = await queryOne('SELECT id FROM medicines WHERE code = ?', [skuCode]);
+        if (dupMed) return { ok: false as const, error: `Medicine code '${skuCode}' already exists.`, httpStatus: 409 };
+        const classification = ['otc', 'prescription_only', 'controlled'].includes(subCategory)
+          ? subCategory
+          : subCategory === 'otc'
+            ? 'otc'
+            : 'prescription_only';
+        const rxReq = classification === 'otc' ? 0 : 1;
+        const medDisplay = `${brandName} ${strength}`.trim();
+        const catName = b.category_name || 'General';
+        const medIns = await execute(
+          `INSERT INTO medicines (
+            code, medicine_name, generic_name, brand_name, category, strength, form,
+            barcode, manufacturer, unit_of_measure, purchase_price, unit_price, stock_qty,
+            reorder_level, classification, prescription_required, active, status, batch_number, expiry_date
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 'active', ?, ?)`,
+          [
+            skuCode,
+            medDisplay,
+            genericName,
+            brandName,
+            catName,
+            strength,
+            dosageSpec,
+            b.barcode || null,
+            b.manufacturer || null,
+            baseUom,
+            defaultCost,
+            defaultSell,
+            reorderLevel,
+            classification,
+            rxReq,
+            'INIT-01',
+            '2028-12-31',
+          ]
+        );
+        medicineId = medIns.insertId;
+      }
+
+      const storeCategory = itemType === 'medicine' ? 'medicine' : subCategory === 'reagent' ? 'reagent' : 'consumable';
+      const storeDisplayName =
+        itemType === 'medicine' ? `${brandName} (${genericName}${strength ? ` ${strength}` : ''})`.trim() : `${genericName} — ${brandName}`.trim();
+      const siIns = await execute(
+        'INSERT INTO store_items (code, name, category, unit, medicine_id, reorder_level, unit_cost, selling_price, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+        [skuCode, storeDisplayName, storeCategory, baseUom, medicineId, reorderLevel, defaultCost, defaultSell]
+      );
+
+      const brandIns = await execute(
+        `INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, barcode, store_item_id, medicine_id, default_unit_cost, default_selling_price, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [masterId, skuCode, brandName, b.manufacturer || null, b.barcode || null, siIns.insertId, medicineId, defaultCost, defaultSell]
+      );
+
+      // UoM conversions
+      await execute(
+        'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 1, 0, 1)',
+        [brandIns.insertId, baseUom]
+      );
+      if (Array.isArray(b.uoms)) {
+        for (const u of b.uoms) {
+          const uName = String(u?.uom_name || '').trim();
+          const factor = Math.floor(Number(u?.conversion_to_base || 0));
+          if (uName && factor > 1) {
+            await execute(
+              'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, ?, ?, 0)',
+              [brandIns.insertId, uName, factor, u.is_purchase_default ? 1 : 0]
+            );
+          }
+        }
+      }
+
+      await writeAuditLog({
+        user: req.user,
+        action: 'inventory.master_brand.create',
+        entityType: 'inventory_brand_sku',
+        entityId: brandIns.insertId,
+        after: { masterId, itemType, genericName, brandName, skuCode, requiresExpiry },
+        req,
+      });
+
+      return {
+        ok: true as const,
+        masterId,
+        brandSkuId: brandIns.insertId,
+        storeItemId: siIns.insertId,
+        medicineId,
+      };
+    });
+
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('store:updated', { action: 'master_created' });
+    broadcastClinicEvent('pharmacy:updated', { action: 'master_created' });
+    res.status(201).json(result);
+  }
+);
+
+router.post(
+  '/inventory/brands',
+  requireAuth,
+  requirePermission('store.grn.create', 'pharmacy.medicine.manage', 'catalog.manage'),
+  async (req: AuthRequest, res: Response) => {
+    const b = req.body || {};
+    const masterId = Number(b.master_id || 0);
+    const brandName = String(b.brand_name || '').trim();
+    const skuCode = String(b.sku_code || '').trim().toUpperCase();
+    if (!masterId || !brandName || !skuCode) {
+      return res.status(400).json({ error: 'master_id, brand_name, and sku_code are required.' });
+    }
+
+    const result = await withTransaction(async () => {
+      const master = await queryOne<{
+        id: number;
+        generic_name: string;
+        item_type: string;
+        sub_category: string;
+        dosage_form_or_spec: string;
+        strength: string | null;
+        base_uom: string;
+        reorder_level: number;
+      }>('SELECT * FROM inventory_item_masters WHERE id = ?', [masterId]);
+      if (!master) return { ok: false as const, error: 'Generic Item Master not found.', httpStatus: 404 };
+
+      const dupSku = await queryOne('SELECT id FROM inventory_brand_skus WHERE sku_code = ?', [skuCode]);
+      const dupStore = await queryOne('SELECT id FROM store_items WHERE code = ?', [skuCode]);
+      if (dupSku || dupStore) return { ok: false as const, error: `SKU code '${skuCode}' already exists.`, httpStatus: 409 };
+
+      const defaultCost = Math.max(0, Number(b.default_unit_cost || 0));
+      const defaultSell = Math.max(0, Number(b.default_selling_price || 0));
+
+      let medicineId: number | null = null;
+      if (master.item_type === 'medicine') {
+        const classification = ['otc', 'prescription_only', 'controlled'].includes(master.sub_category)
+          ? master.sub_category
+          : 'prescription_only';
+        const rxReq = classification === 'otc' ? 0 : 1;
+        const medIns = await execute(
+          `INSERT INTO medicines (
+            code, medicine_name, generic_name, brand_name, category, strength, form,
+            barcode, manufacturer, unit_of_measure, purchase_price, unit_price, stock_qty,
+            reorder_level, classification, prescription_required, active, status, batch_number, expiry_date
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 'active', 'INIT-01', '2028-12-31')`,
+          [
+            skuCode,
+            `${brandName} ${master.strength || ''}`.trim(),
+            master.generic_name.replace(master.strength || '', '').trim() || master.generic_name,
+            brandName,
+            b.category_name || 'General',
+            master.strength || '',
+            master.dosage_form_or_spec,
+            b.barcode || null,
+            b.manufacturer || null,
+            master.base_uom,
+            defaultCost,
+            defaultSell,
+            master.reorder_level,
+            classification,
+            rxReq,
+          ]
+        );
+        medicineId = medIns.insertId;
+      }
+
+      const storeCat = master.item_type === 'medicine' ? 'medicine' : master.sub_category === 'reagent' ? 'reagent' : 'consumable';
+      const siIns = await execute(
+        'INSERT INTO store_items (code, name, category, unit, medicine_id, reorder_level, unit_cost, selling_price, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+        [
+          skuCode,
+          master.item_type === 'medicine' ? `${brandName} (${master.generic_name})` : `${master.generic_name} — ${brandName}`,
+          storeCat,
+          master.base_uom,
+          medicineId,
+          master.reorder_level,
+          defaultCost,
+          defaultSell,
+        ]
+      );
+
+      const brandIns = await execute(
+        `INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, barcode, store_item_id, medicine_id, default_unit_cost, default_selling_price, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [masterId, skuCode, brandName, b.manufacturer || null, b.barcode || null, siIns.insertId, medicineId, defaultCost, defaultSell]
+      );
+
+      await execute(
+        'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 1, 0, 1)',
+        [brandIns.insertId, master.base_uom]
+      );
+      if (Array.isArray(b.uoms)) {
+        for (const u of b.uoms) {
+          const uName = String(u?.uom_name || '').trim();
+          const factor = Math.floor(Number(u?.conversion_to_base || 0));
+          if (uName && factor > 1) {
+            await execute(
+              'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, ?, ?, 0)',
+              [brandIns.insertId, uName, factor, u.is_purchase_default ? 1 : 0]
+            );
+          }
+        }
+      }
+
+      await writeAuditLog({
+        user: req.user,
+        action: 'inventory.brand.create',
+        entityType: 'inventory_brand_sku',
+        entityId: brandIns.insertId,
+        after: { masterId, brandName, skuCode },
+        req,
+      });
+
+      return { ok: true as const, brandSkuId: brandIns.insertId, storeItemId: siIns.insertId, medicineId };
+    });
+
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('store:updated', { action: 'brand_created' });
+    broadcastClinicEvent('pharmacy:updated', { action: 'brand_created' });
+    res.status(201).json(result);
+  }
+);
+
+router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), async (req: AuthRequest, res: Response) => {
+  const {
+    supplier_name,
+    invoice_ref,
+    notes,
+    item_id,
+    brand_sku_id,
+    batch_number,
+    expiry_date,
+    quantity,
+    uom_qty,
+    uom_name,
+    unit_cost,
+    unit_selling_price,
+    destination_location = 'main_store',
+  } = req.body || {};
+
   const todayStr = await getClinicToday();
 
   const result = await withTransaction(async () => {
-    const item = await queryOne<{ id: number; code: string; name: string }>('SELECT id, code, name FROM store_items WHERE id = ?', [
-      Number(item_id),
+    let item: { id: number; code: string; name: string; medicine_id: number | null; category: string } | null = null;
+    let brand: { id: number; master_id: number; requires_expiry: number; default_selling_price: number } | null = null;
+
+    if (brand_sku_id) {
+      brand = await queryOne<{ id: number; master_id: number; requires_expiry: number; default_selling_price: number; store_item_id: number }>(
+        `SELECT ib.id, ib.master_id, ib.default_selling_price, ib.store_item_id, im.requires_expiry
+         FROM inventory_brand_skus ib
+         INNER JOIN inventory_item_masters im ON im.id = ib.master_id
+         WHERE ib.id = ?`,
+        [Number(brand_sku_id)]
+      );
+      if (!brand) return { ok: false as const, error: 'Brand SKU not found', httpStatus: 404 };
+      item = await queryOne<{ id: number; code: string; name: string; medicine_id: number | null; category: string }>(
+        'SELECT id, code, name, medicine_id, category FROM store_items WHERE id = ?',
+        [(brand as unknown as { store_item_id: number }).store_item_id]
+      );
+    } else if (item_id) {
+      item = await queryOne<{ id: number; code: string; name: string; medicine_id: number | null; category: string }>(
+        'SELECT id, code, name, medicine_id, category FROM store_items WHERE id = ?',
+        [Number(item_id)]
+      );
+      if (item) {
+        brand = await queryOne<{ id: number; master_id: number; requires_expiry: number; default_selling_price: number }>(
+          `SELECT ib.id, ib.master_id, ib.default_selling_price, im.requires_expiry
+           FROM inventory_brand_skus ib
+           INNER JOIN inventory_item_masters im ON im.id = ib.master_id
+           WHERE ib.store_item_id = ? LIMIT 1`,
+          [item.id]
+        );
+      }
+    }
+
+    if (!item) return { ok: false as const, error: 'Store item / Brand SKU not found', httpStatus: 404 };
+    const requiresExp = brand ? Number(brand.requires_expiry) === 1 : item.category !== 'consumable';
+
+    const cleanExp = expiry_date ? String(expiry_date).slice(0, 10) : null;
+    if (requiresExp && !cleanExp) {
+      return { ok: false as const, error: 'Expiry date is mandatory for medicines and expiry-tracked reagents.', httpStatus: 400 };
+    }
+    if (cleanExp && cleanExp < todayStr) {
+      return { ok: false as const, error: `Cannot receive already-expired stock (${cleanExp}).`, httpStatus: 400 };
+    }
+
+    let factor = 1;
+    let chosenUomName: string | null = uom_name ? String(uom_name).trim() : null;
+    if (brand && chosenUomName) {
+      const uomRow = await queryOne<{ conversion_to_base: number }>(
+        'SELECT conversion_to_base FROM inventory_uom_conversions WHERE brand_sku_id = ? AND uom_name = ? LIMIT 1',
+        [brand.id, chosenUomName]
+      );
+      if (uomRow && Number(uomRow.conversion_to_base) > 0) {
+        factor = Number(uomRow.conversion_to_base);
+      }
+    }
+
+    const packCount = uom_qty !== undefined && uom_qty !== '' ? Number(uom_qty) : null;
+    const baseQty = packCount !== null && packCount > 0 ? Math.floor(packCount * factor) : Math.floor(Number(quantity || 0));
+    const cost = Math.max(0, Number(unit_cost || 0));
+    const sellPrice =
+      unit_selling_price !== undefined && unit_selling_price !== ''
+        ? Math.max(0, Number(unit_selling_price))
+        : Number(brand?.default_selling_price || 0);
+
+    if (!supplier_name?.trim() || !batch_number?.trim() || baseQty <= 0) {
+      return { ok: false as const, error: 'Supplier, batch number, and positive quantity are required.', httpStatus: 400 };
+    }
+
+    const destLoc = await queryOne<{ code: string }>('SELECT code FROM inventory_locations WHERE code = ? AND active = 1', [
+      String(destination_location || 'main_store'),
     ]);
-    if (!item) return { ok: false as const, error: 'Store item not found', httpStatus: 404 };
+    const targetLocation = destLoc?.code || 'main_store';
 
     const grnNumber = await nextSequence('GRN');
-    const totalCost = Number((qty * cost).toFixed(2));
+    const totalCost = Number((baseQty * cost).toFixed(2));
     const grnRes = await execute(
       'INSERT INTO goods_receipts (grn_number, supplier_name, invoice_ref, total_cost, notes, received_by) VALUES (?, ?, ?, ?, ?, ?)',
       [grnNumber, supplier_name.trim(), invoice_ref || null, totalCost, notes || null, req.user!.id]
     );
     await execute(
-      'INSERT INTO grn_items (grn_id, item_id, batch_number, expiry_date, quantity, unit_cost) VALUES (?, ?, ?, ?, ?, ?)',
-      [grnRes.insertId, item.id, batch_number.trim(), expiry_date, qty, cost]
+      `INSERT INTO grn_items (grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, unit_selling_price, received_uom, uom_qty)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        grnRes.insertId,
+        item.id,
+        brand?.id ?? null,
+        batch_number.trim(),
+        cleanExp,
+        baseQty,
+        cost,
+        sellPrice,
+        chosenUomName,
+        packCount,
+      ]
     );
     const batchRes = await execute(
-      "INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, qty_on_hand, unit_cost, status) VALUES (?, 'main_store', ?, ?, ?, ?, 'active')",
-      [item.id, batch_number.trim(), expiry_date, qty, cost]
+      `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, received_uom, uom_qty, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+      [
+        item.id,
+        brand?.id ?? null,
+        targetLocation,
+        batch_number.trim(),
+        cleanExp,
+        baseQty,
+        baseQty,
+        cost,
+        sellPrice,
+        chosenUomName,
+        packCount,
+      ]
     );
+
+    if (item.medicine_id && targetLocation === 'dispensary') {
+      await syncMedicineFromBatches(item.medicine_id);
+    }
 
     let jeId: number | null = null;
     if (totalCost > 0) {
@@ -7679,7 +8246,7 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
         description: `Inventory receipt ${grnNumber} (${supplier_name.trim()})`,
         postedBy: req.user!.id,
         lines: [
-          { accountCode: '1200', debit: totalCost, memo: `${item.code} x ${qty}` },
+          { accountCode: '1200', debit: totalCost, memo: `${item.code} x ${baseQty}` },
           { accountCode: '2100', credit: totalCost, memo: `${billNumber} payable to ${supplier_name.trim()}` },
         ],
       });
@@ -7688,8 +8255,8 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
 
     await execute(
       `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
-       VALUES (?, ?, 'main_store', 'grn_receive', ?, ?, ?, 'goods_receipt', ?, ?, ?)`,
-      [item.id, batchRes.insertId, qty, cost, totalCost, grnRes.insertId, jeId, req.user!.id]
+       VALUES (?, ?, ?, 'grn_receive', ?, ?, ?, 'goods_receipt', ?, ?, ?)`,
+      [item.id, batchRes.insertId, targetLocation, baseQty, cost, totalCost, grnRes.insertId, jeId, req.user!.id]
     );
 
     await writeAuditLog({
@@ -7697,42 +8264,62 @@ router.post('/store/grn', requireAuth, requirePermission('store.grn.create'), as
       action: 'store.grn.create',
       entityType: 'goods_receipt',
       entityId: grnRes.insertId,
-      after: { grnNumber, supplier_name, item: item.code, batch_number, expiry_date, qty, totalCost },
+      after: { grnNumber, supplier_name, item: item.code, batch_number, expiry_date: cleanExp, qty: baseQty, unitCost: cost, unitSellingPrice: sellPrice, totalCost },
       req,
     });
 
-    return { ok: true as const, id: grnRes.insertId, grnNumber };
+    return { ok: true as const, id: grnRes.insertId, grnNumber, baseQty, batchId: batchRes.insertId };
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { grnNumber: result.grnNumber });
+  broadcastClinicEvent('pharmacy:updated', { grnNumber: result.grnNumber });
   res.status(201).json(result);
 });
 
 router.post('/store/requisitions', requireAuth, requirePermission('store.requisition.create'), async (req: AuthRequest, res: Response) => {
-  const { to_location = 'dispensary', item_id, requested_qty, notes } = req.body || {};
-  const qty = Number(requested_qty || 0);
-  if (!['dispensary', 'lab', 'ward'].includes(to_location) || !item_id || qty <= 0) {
-    return res.status(400).json({ error: 'Valid destination, store item, and positive quantity are required.' });
+  const { to_location = 'dispensary', item_id, brand_sku_id, requested_qty, notes } = req.body || {};
+  const qty = Math.floor(Number(requested_qty || 0));
+  if (!to_location || String(to_location) === 'main_store' || (!item_id && !brand_sku_id) || qty <= 0) {
+    return res.status(400).json({ error: 'Valid destination location, item/brand, and positive quantity are required.' });
   }
 
   const result = await withTransaction(async () => {
-    const item = await queryOne<{ id: number; name: string }>('SELECT id, name FROM store_items WHERE id = ?', [Number(item_id)]);
+    const validLoc = await queryOne<{ code: string; name: string }>(
+      "SELECT code, name FROM inventory_locations WHERE code = ? AND code != 'main_store' AND active = 1",
+      [String(to_location)]
+    );
+    if (!validLoc) return { ok: false as const, error: `Unknown destination sub-store '${to_location}'.`, httpStatus: 400 };
+
+    let targetItemId = Number(item_id || 0);
+    let resolvedBrandId: number | null = brand_sku_id ? Number(brand_sku_id) : null;
+    if (resolvedBrandId && !targetItemId) {
+      const br = await queryOne<{ store_item_id: number }>('SELECT store_item_id FROM inventory_brand_skus WHERE id = ?', [resolvedBrandId]);
+      if (br?.store_item_id) targetItemId = br.store_item_id;
+    }
+
+    const item = await queryOne<{ id: number; name: string }>('SELECT id, name FROM store_items WHERE id = ?', [targetItemId]);
     if (!item) return { ok: false as const, error: 'Store item not found', httpStatus: 404 };
+
+    if (!resolvedBrandId) {
+      const br = await queryOne<{ id: number }>('SELECT id FROM inventory_brand_skus WHERE store_item_id = ? LIMIT 1', [item.id]);
+      resolvedBrandId = br?.id ?? null;
+    }
 
     const reqNumber = await nextSequence('REQ');
     const reqRes = await execute(
       "INSERT INTO stock_requisitions (req_number, from_location, to_location, status, notes, requested_by) VALUES (?, 'main_store', ?, 'pending', ?, ?)",
-      [reqNumber, to_location, notes || null, req.user!.id]
+      [reqNumber, validLoc.code, notes || null, req.user!.id]
     );
     await execute(
-      'INSERT INTO stock_requisition_items (requisition_id, item_id, requested_qty, issued_qty) VALUES (?, ?, ?, 0)',
-      [reqRes.insertId, item.id, qty]
+      'INSERT INTO stock_requisition_items (requisition_id, item_id, brand_sku_id, requested_qty, issued_qty) VALUES (?, ?, ?, ?, 0)',
+      [reqRes.insertId, item.id, resolvedBrandId, qty]
     );
 
     await createNotification({
       targetRole: 'STO',
       title: 'New Store Requisition',
-      message: `${reqNumber}: ${to_location} requested ${qty} × ${item.name}.`,
+      message: `${reqNumber}: ${validLoc.name} requested ${qty} × ${item.name}.`,
       severity: 'info',
       entityType: 'stock_requisition',
       entityId: reqRes.insertId,
@@ -7743,7 +8330,7 @@ router.post('/store/requisitions', requireAuth, requirePermission('store.requisi
       action: 'store.requisition.create',
       entityType: 'stock_requisition',
       entityId: reqRes.insertId,
-      after: { reqNumber, to_location, item: item.name, qty },
+      after: { reqNumber, to_location: validLoc.code, item: item.name, qty },
       req,
     });
 
@@ -7751,6 +8338,7 @@ router.post('/store/requisitions', requireAuth, requirePermission('store.requisi
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { reqNumber: result.reqNumber });
   res.status(201).json(result);
 });
 
@@ -7766,7 +8354,14 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
     if (!reqRow) return { ok: false as const, error: 'Requisition not found', httpStatus: 404 };
     if (reqRow.status !== 'pending') return { ok: false as const, error: 'Requisition already processed.', httpStatus: 409 };
 
-    const reqItems = await query<{ id: number; item_id: number; requested_qty: number; medicine_id: number | null; item_name: string }>(
+    const reqItems = await query<{
+      id: number;
+      item_id: number;
+      brand_sku_id: number | null;
+      requested_qty: number;
+      medicine_id: number | null;
+      item_name: string;
+    }>(
       `SELECT sri.*, si.medicine_id, si.name AS item_name
        FROM stock_requisition_items sri
        INNER JOIN store_items si ON si.id = sri.item_id
@@ -7776,11 +8371,20 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
 
     const fefoTransfers: Array<{ item: string; issued: number; batches: string[] }> = [];
     for (const ri of reqItems) {
-      const batches = await query<{ id: number; batch_number: string; expiry_date: string; qty_on_hand: number; unit_cost: number }>(
-        `SELECT id, batch_number, expiry_date, qty_on_hand, unit_cost
+      const batches = await query<{
+        id: number;
+        brand_sku_id: number | null;
+        batch_number: string;
+        expiry_date: string | null;
+        qty_on_hand: number;
+        unit_cost: number;
+        unit_selling_price: number;
+      }>(
+        `SELECT id, brand_sku_id, batch_number, expiry_date, qty_on_hand, unit_cost, unit_selling_price
          FROM stock_batches
-         WHERE item_id = ? AND location = 'main_store' AND status = 'active' AND qty_on_hand > 0 AND expiry_date >= ?
-         ORDER BY expiry_date ASC, id ASC`,
+         WHERE item_id = ? AND location = 'main_store' AND status = 'active' AND qty_on_hand > 0
+           AND (expiry_date IS NULL OR expiry_date >= ?)
+         ORDER BY COALESCE(expiry_date, '9999-12-31') ASC, id ASC`,
         [ri.item_id, today]
       );
       const avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
@@ -7805,8 +8409,19 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
           return { ok: false as const, error: `Concurrent update on batch ${b.batch_number}; retry.`, httpStatus: 409 };
         }
         const destBatchRes = await execute(
-          "INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, qty_on_hand, unit_cost, status) VALUES (?, ?, ?, ?, ?, ?, 'active')",
-          [ri.item_id, reqRow.to_location, b.batch_number, b.expiry_date, take, b.unit_cost]
+          `INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+          [
+            ri.item_id,
+            b.brand_sku_id ?? ri.brand_sku_id ?? null,
+            reqRow.to_location,
+            b.batch_number,
+            b.expiry_date,
+            take,
+            take,
+            b.unit_cost,
+            Number(b.unit_selling_price || 0),
+          ]
         );
         const moveCost = Number((take * Number(b.unit_cost || 0)).toFixed(2));
         await execute(
@@ -7836,8 +8451,16 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
       reqId,
     ]);
 
+    const notifRole =
+      reqRow.to_location === 'lab'
+        ? 'LAB'
+        : reqRow.to_location === 'ward'
+          ? 'WRD'
+          : ['nursing', 'emg'].includes(reqRow.to_location)
+            ? 'NUR'
+            : 'PHA';
     await createNotification({
-      targetRole: reqRow.to_location === 'lab' ? 'LAB' : reqRow.to_location === 'ward' ? 'WRD' : 'PHA',
+      targetRole: notifRole,
       title: 'Stock Issued from Main Store',
       message: `${reqRow.req_number} issued to ${reqRow.to_location} via FEFO.`,
       severity: 'info',
@@ -7858,6 +8481,8 @@ router.post('/store/requisitions/:id/issue', requireAuth, requirePermission('sto
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { reqId });
+  broadcastClinicEvent('pharmacy:updated', { reqId });
   res.json(result);
 });
 
@@ -7931,8 +8556,288 @@ router.post('/store/batches/:id/block', requireAuth, requirePermission('store.ex
   });
 
   if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+  broadcastClinicEvent('store:updated', { batchId });
+  broadcastClinicEvent('pharmacy:updated', { batchId });
   res.json(result);
 });
+
+router.post(
+  '/store/consumptions',
+  requireAuth,
+  requirePermission('store.requisition.create', 'store.requisition.issue', 'nursing.procedure.perform', 'lab.result.enter', 'ipd.bed.assign'),
+  async (req: AuthRequest, res: Response) => {
+    const { location_code, item_id, batch_id, quantity, department_note } = req.body || {};
+    const qty = Math.floor(Number(quantity || 0));
+    if (!location_code || !item_id || qty <= 0) {
+      return res.status(400).json({ error: 'Department location, item, and positive quantity are required.' });
+    }
+    const today = await getClinicToday();
+
+    const result = await withTransaction(async () => {
+      const loc = await queryOne<{ code: string; name: string }>('SELECT code, name FROM inventory_locations WHERE code = ? AND active = 1', [
+        String(location_code),
+      ]);
+      if (!loc) return { ok: false as const, error: 'Invalid department location.', httpStatus: 400 };
+
+      const item = await queryOne<{ id: number; code: string; name: string; medicine_id: number | null }>(
+        'SELECT id, code, name, medicine_id FROM store_items WHERE id = ?',
+        [Number(item_id)]
+      );
+      if (!item) return { ok: false as const, error: 'Store item not found.', httpStatus: 404 };
+
+      const batches = await query<{ id: number; batch_number: string; qty_on_hand: number; unit_cost: number }>(
+        `SELECT id, batch_number, qty_on_hand, unit_cost
+         FROM stock_batches
+         WHERE item_id = ? AND location = ? AND status = 'active' AND qty_on_hand > 0
+           AND (expiry_date IS NULL OR expiry_date >= ?)
+         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, COALESCE(expiry_date, '9999-12-31') ASC, id ASC`,
+        [item.id, loc.code, today, batch_id ? Number(batch_id) : -1]
+      );
+      const avail = batches.reduce((s, b) => s + Number(b.qty_on_hand), 0);
+      if (avail < qty) {
+        return {
+          ok: false as const,
+          error: `Insufficient ${loc.name} stock for ${item.name} (available: ${avail}, requested: ${qty}).`,
+          httpStatus: 409,
+        };
+      }
+
+      const consNum = await nextSequence('CON');
+      let need = qty;
+      let totalCost = 0;
+      let primaryBatchId: number | null = null;
+      for (const b of batches) {
+        if (need <= 0) break;
+        const take = Math.min(need, Number(b.qty_on_hand));
+        const upd = await execute(
+          "UPDATE stock_batches SET qty_on_hand = qty_on_hand - ?, status = CASE WHEN qty_on_hand - ? <= 0 THEN 'depleted' ELSE 'active' END WHERE id = ? AND qty_on_hand >= ?",
+          [take, take, b.id, take]
+        );
+        if (upd.affectedRows === 0) {
+          return { ok: false as const, error: `Concurrent update on batch ${b.batch_number}; retry.`, httpStatus: 409 };
+        }
+        if (!primaryBatchId) primaryBatchId = b.id;
+        const unitCost = Number(b.unit_cost || 0);
+        const lineCost = Number((take * unitCost).toFixed(2));
+        totalCost = Number((totalCost + lineCost).toFixed(2));
+        await execute(
+          `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, created_by)
+           VALUES (?, ?, ?, 'dept_consume', ?, ?, ?, 'department_consumption', NULL, ?)`,
+          [item.id, b.id, loc.code, -take, unitCost, lineCost, req.user!.id]
+        );
+        need -= take;
+      }
+
+      const avgCost = qty > 0 ? Number((totalCost / qty).toFixed(2)) : 0;
+      const dcRes = await execute(
+        `INSERT INTO department_consumptions (consumption_number, location_code, item_id, batch_id, quantity, unit_cost, total_cost, consumed_by, department_note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [consNum, loc.code, item.id, primaryBatchId, qty, avgCost, totalCost, req.user!.id, department_note?.trim() || null]
+      );
+
+      if (totalCost > 0) {
+        await postJournalEntry({
+          sourceType: 'dept_consume',
+          sourceId: dcRes.insertId,
+          description: `Department consumption ${consNum} (${loc.name}: ${item.name})`,
+          postedBy: req.user!.id,
+          lines: [
+            { accountCode: '5010', debit: totalCost, memo: `${loc.name} usage: ${item.code} x ${qty}` },
+            { accountCode: '1200', credit: totalCost, memo: `${loc.code} store stock consumed` },
+          ],
+        });
+      }
+
+      if (item.medicine_id && loc.code === 'dispensary') {
+        await syncMedicineFromBatches(item.medicine_id);
+      }
+
+      await writeAuditLog({
+        user: req.user,
+        action: 'store.consumption.create',
+        entityType: 'department_consumption',
+        entityId: dcRes.insertId,
+        after: { consumptionNumber: consNum, location: loc.code, item: item.code, qty, totalCost },
+        req,
+      });
+
+      return { ok: true as const, id: dcRes.insertId, consumptionNumber: consNum, totalCost };
+    });
+
+    if (!result.ok) return res.status(result.httpStatus).json({ error: result.error });
+    broadcastClinicEvent('store:updated', { consumptionNumber: result.consumptionNumber });
+    res.status(201).json(result);
+  }
+);
+
+router.get(
+  '/inventory/reports',
+  requireAuth,
+  requirePermission('store.item.read', 'pharmacy.report.view', 'finance.report.view'),
+  async (req, res) => {
+    const today = await getClinicToday();
+    const in30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    const in60 = new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10);
+    const in90 = new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10);
+    const locFilter = req.query.location ? String(req.query.location).trim() : '';
+    const typeFilter = req.query.item_type ? String(req.query.item_type).trim() : '';
+    const from = req.query.from ? String(req.query.from).slice(0, 10) : '2000-01-01';
+    const to = req.query.to ? String(req.query.to).slice(0, 10) : '2099-12-31';
+
+    const batchClauses: string[] = ["(sb.qty_on_hand > 0 OR sb.status = 'blocked_expired')"];
+    const batchParams: unknown[] = [];
+    if (locFilter && locFilter !== 'all') {
+      batchClauses.push('sb.location = ?');
+      batchParams.push(locFilter);
+    }
+    if (typeFilter && ['medicine', 'non_medicine'].includes(typeFilter)) {
+      batchClauses.push("COALESCE(im.item_type, CASE WHEN si.category = 'medicine' THEN 'medicine' ELSE 'non_medicine' END) = ?");
+      batchParams.push(typeFilter);
+    }
+
+    const [stockBalance, consumptions, deptTransfers] = await Promise.all([
+      query<Record<string, unknown>>(
+        `SELECT sb.id AS batch_id, sb.batch_number, sb.location, sb.expiry_date, sb.qty_on_hand, sb.initial_qty,
+                sb.unit_cost,
+                CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(ib.default_selling_price, si.selling_price, 0) END AS unit_selling_price,
+                sb.status, sb.received_at,
+                si.id AS item_id, si.code AS sku_code, si.name AS item_name, si.category, si.unit AS base_uom,
+                ib.id AS brand_sku_id, COALESCE(ib.brand_name, si.name) AS brand_name, ib.manufacturer,
+                im.id AS master_id, COALESCE(im.generic_name, si.name) AS generic_name,
+                COALESCE(im.item_type, CASE WHEN si.category = 'medicine' THEN 'medicine' ELSE 'non_medicine' END) AS item_type,
+                COALESCE(im.requires_expiry, 1) AS requires_expiry,
+                ROUND(sb.qty_on_hand * sb.unit_cost, 2) AS cost_value,
+                ROUND(sb.qty_on_hand * (CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(ib.default_selling_price, si.selling_price, 0) END), 2) AS retail_value
+         FROM stock_batches sb
+         INNER JOIN store_items si ON si.id = sb.item_id
+         LEFT JOIN inventory_brand_skus ib ON ib.id = sb.brand_sku_id
+         LEFT JOIN inventory_item_masters im ON im.id = ib.master_id
+         WHERE ${batchClauses.join(' AND ')}
+         ORDER BY COALESCE(im.generic_name, si.name) ASC, COALESCE(ib.brand_name, si.name) ASC, CASE WHEN sb.expiry_date IS NULL THEN 1 ELSE 0 END, sb.expiry_date ASC, sb.id ASC`,
+        batchParams
+      ),
+      query<Record<string, unknown>>(
+        `SELECT dc.*, si.code AS item_code, si.name AS item_name, si.category, si.unit,
+                COALESCE(im.item_type, CASE WHEN si.category = 'medicine' THEN 'medicine' ELSE 'non_medicine' END) AS item_type,
+                il.name AS location_name, u.full_name AS consumed_by_name, sb.batch_number
+         FROM department_consumptions dc
+         INNER JOIN store_items si ON si.id = dc.item_id
+         LEFT JOIN inventory_brand_skus ib ON ib.store_item_id = si.id
+         LEFT JOIN inventory_item_masters im ON im.id = ib.master_id
+         LEFT JOIN inventory_locations il ON il.code = dc.location_code
+         LEFT JOIN users u ON u.id = dc.consumed_by
+         LEFT JOIN stock_batches sb ON sb.id = dc.batch_id
+         WHERE substr(dc.consumed_at, 1, 10) BETWEEN ? AND ?
+           ${locFilter && locFilter !== 'all' ? 'AND dc.location_code = ?' : ''}
+         ORDER BY dc.id DESC`,
+        locFilter && locFilter !== 'all' ? [from, to, locFilter] : [from, to]
+      ),
+      query<Record<string, unknown>>(
+        `SELECT sm.location, COALESCE(il.name, sm.location) AS location_name,
+                si.category, COUNT(*) AS tx_count,
+                SUM(ABS(sm.quantity_change)) AS total_units,
+                ROUND(SUM(sm.total_cost), 2) AS total_cost
+         FROM stock_movements sm
+         INNER JOIN store_items si ON si.id = sm.item_id
+         LEFT JOIN inventory_locations il ON il.code = sm.location
+         WHERE sm.movement_type IN ('dept_consume', 'transfer_in')
+           AND sm.location != 'main_store'
+           AND substr(sm.created_at, 1, 10) BETWEEN ? AND ?
+         GROUP BY sm.location, si.category
+         ORDER BY total_cost DESC`,
+        [from, to]
+      ),
+    ]);
+
+    const activeStock = stockBalance.filter((r) => r.status === 'active' && Number(r.qty_on_hand) > 0);
+    const totalCostValue = Number(activeStock.reduce((s, r) => s + Number(r.cost_value || 0), 0).toFixed(2));
+    const totalRetailValue = Number(activeStock.reduce((s, r) => s + Number(r.retail_value || 0), 0).toFixed(2));
+    const medicineCostValue = Number(
+      activeStock.filter((r) => r.item_type === 'medicine').reduce((s, r) => s + Number(r.cost_value || 0), 0).toFixed(2)
+    );
+    const medicineRetailValue = Number(
+      activeStock.filter((r) => r.item_type === 'medicine').reduce((s, r) => s + Number(r.retail_value || 0), 0).toFixed(2)
+    );
+    const nonMedCostValue = Number(
+      activeStock.filter((r) => r.item_type !== 'medicine').reduce((s, r) => s + Number(r.cost_value || 0), 0).toFixed(2)
+    );
+
+    const byLocationMap = new Map<string, { location: string; units: number; cost_value: number; retail_value: number }>();
+    for (const r of activeStock) {
+      const loc = String(r.location);
+      const cur = byLocationMap.get(loc) || { location: loc, units: 0, cost_value: 0, retail_value: 0 };
+      cur.units += Number(r.qty_on_hand || 0);
+      cur.cost_value = Number((cur.cost_value + Number(r.cost_value || 0)).toFixed(2));
+      cur.retail_value = Number((cur.retail_value + Number(r.retail_value || 0)).toFixed(2));
+      byLocationMap.set(loc, cur);
+    }
+
+    const expiryReport = activeStock
+      .filter((r) => r.expiry_date && String(r.expiry_date) <= in90)
+      .map((r) => {
+        const exp = String(r.expiry_date);
+        const daysLeft = Math.ceil((new Date(`${exp}T00:00:00Z`).getTime() - new Date(`${today}T00:00:00Z`).getTime()) / 86400000);
+        const alert_band =
+          exp < today ? 'expired' : exp <= in30 ? 'critical_30d' : exp <= in60 ? 'warning_60d' : 'watch_90d';
+        return {
+          ...r,
+          days_left: daysLeft,
+          alert_band,
+        };
+      });
+
+    const consByDeptMap = new Map<string, { location_code: string; location_name: string; events: number; total_units: number; total_cost: number }>();
+    for (const c of consumptions) {
+      const code = String(c.location_code);
+      const cur = consByDeptMap.get(code) || {
+        location_code: code,
+        location_name: String(c.location_name || code),
+        events: 0,
+        total_units: 0,
+        total_cost: 0,
+      };
+      cur.events += 1;
+      cur.total_units += Number(c.quantity || 0);
+      cur.total_cost = Number((cur.total_cost + Number(c.total_cost || 0)).toFixed(2));
+      consByDeptMap.set(code, cur);
+    }
+
+    res.json({
+      generatedAt: nowSql(),
+      range: { from, to },
+      stockBalance,
+      valuation: {
+        summary: {
+          totalBatches: activeStock.length,
+          totalUnits: activeStock.reduce((s, r) => s + Number(r.qty_on_hand || 0), 0),
+          totalCostValue,
+          totalRetailValue,
+          projectedMargin: Number((medicineRetailValue - medicineCostValue).toFixed(2)),
+          medicineCostValue,
+          medicineRetailValue,
+          nonMedCostValue,
+        },
+        byLocation: Array.from(byLocationMap.values()),
+        rows: activeStock,
+      },
+      expiryReport: {
+        summary: {
+          expiredCount: expiryReport.filter((x) => x.alert_band === 'expired').length,
+          critical30dCount: expiryReport.filter((x) => x.alert_band === 'critical_30d').length,
+          warning60dCount: expiryReport.filter((x) => x.alert_band === 'warning_60d').length,
+          watch90dCount: expiryReport.filter((x) => x.alert_band === 'watch_90d').length,
+          valueAtRisk: Number(expiryReport.reduce((s, x) => s + Number((x as Record<string, unknown>).cost_value || 0), 0).toFixed(2)),
+        },
+        rows: expiryReport,
+      },
+      departmentalConsumption: {
+        byDepartment: Array.from(consByDeptMap.values()),
+        transfersAndMovements: deptTransfers,
+        rows: consumptions,
+      },
+    });
+  }
+);
 
 // ---------------------------------------------------------------------------
 // INPATIENT (IPD) WARDS, BED BOARD, ADMISSIONS, MAR, BED BILLING & DEPOSITS
@@ -12858,6 +13763,8 @@ router.post('/accounting/grvs', requireAuth, requirePermission('finance.grv.mana
     expiry_date,
     quantity,
     unit_cost,
+    unit_selling_price,
+    brand_sku_id,
   } = req.body || {};
 
   if (approve_immediately) {
@@ -12868,8 +13775,8 @@ router.post('/accounting/grvs', requireAuth, requirePermission('finance.grv.mana
 
   const qty = Number(quantity || 0);
   const cost = Number(unit_cost || 0);
-  if (!supplier_name?.trim() || (!item_id && !new_item_name?.trim()) || !batch_number?.trim() || !expiry_date || qty <= 0 || cost < 0) {
-    return res.status(400).json({ error: 'Supplier, item, batch number, expiry date, positive quantity, and valid unit cost are required.' });
+  if (!supplier_name?.trim() || (!item_id && !new_item_name?.trim()) || !batch_number?.trim() || qty <= 0 || cost < 0) {
+    return res.status(400).json({ error: 'Supplier, item, batch number, positive quantity, and valid unit cost are required.' });
   }
   const recDate = received_date ? String(received_date).slice(0, 10) : await getClinicToday();
 
@@ -12890,18 +13797,40 @@ router.post('/accounting/grvs', requireAuth, requirePermission('finance.grv.mana
       }
     }
 
-    let targetItem: { id: number; code: string; name: string } | null = null;
+    let targetItem: { id: number; code: string; name: string; category: string } | null = null;
+    let resolvedBrand: { id: number; requires_expiry: number; default_selling_price: number } | null = null;
     if (item_id) {
-      targetItem = await queryOne<{ id: number; code: string; name: string }>('SELECT id, code, name FROM store_items WHERE id = ?', [Number(item_id)]);
+      targetItem = await queryOne<{ id: number; code: string; name: string; category: string }>(
+        'SELECT id, code, name, category FROM store_items WHERE id = ?',
+        [Number(item_id)]
+      );
       if (!targetItem) return { ok: false as const, error: 'Store item not found.', httpStatus: 404 };
+      resolvedBrand = await queryOne<{ id: number; requires_expiry: number; default_selling_price: number }>(
+        `SELECT ib.id, COALESCE(im.requires_expiry, 1) AS requires_expiry, ib.default_selling_price
+         FROM inventory_brand_skus ib
+         INNER JOIN inventory_item_masters im ON im.id = ib.master_id
+         WHERE ${brand_sku_id ? 'ib.id = ?' : 'ib.store_item_id = ?'} LIMIT 1`,
+        [brand_sku_id ? Number(brand_sku_id) : targetItem.id]
+      );
     } else {
       const genCode = `GRV-${Date.now().toString().slice(-5)}`;
+      const safeCat = ['medicine', 'reagent', 'consumable'].includes(new_item_category) ? new_item_category : 'consumable';
       const itemIns = await execute(
         'INSERT INTO store_items (code, name, category, unit, reorder_level, unit_cost, selling_price) VALUES (?, ?, ?, ?, 10, ?, ?)',
-        [genCode, new_item_name.trim(), ['medicine', 'reagent', 'consumable'].includes(new_item_category) ? new_item_category : 'consumable', 'Unit', cost, Number((cost * 1.3).toFixed(2))]
+        [genCode, new_item_name.trim(), safeCat, 'Unit', cost, Number((cost * 1.3).toFixed(2))]
       );
-      targetItem = { id: itemIns.insertId, code: genCode, name: new_item_name.trim() };
+      targetItem = { id: itemIns.insertId, code: genCode, name: new_item_name.trim(), category: safeCat };
     }
+
+    const requiresExp = resolvedBrand ? Number(resolvedBrand.requires_expiry) === 1 : targetItem.category !== 'consumable';
+    const cleanExp = expiry_date ? String(expiry_date).slice(0, 10) : null;
+    if (requiresExp && !cleanExp) {
+      return { ok: false as const, error: 'Expiry date is mandatory for medicines and expiry-tracked reagents.', httpStatus: 400 };
+    }
+    const sellPrice =
+      unit_selling_price !== undefined && unit_selling_price !== ''
+        ? Math.max(0, Number(unit_selling_price))
+        : Number(resolvedBrand?.default_selling_price || 0);
 
     const grnNumber = await nextSequence('GRN');
     const totalCost = Number((qty * cost).toFixed(2));
@@ -12928,16 +13857,16 @@ router.post('/accounting/grvs', requireAuth, requirePermission('finance.grv.mana
     );
 
     await execute(
-      'INSERT INTO grn_items (grn_id, item_id, batch_number, expiry_date, quantity, unit_cost) VALUES (?, ?, ?, ?, ?, ?)',
-      [grnRes.insertId, targetItem.id, batch_number.trim(), expiry_date, qty, cost]
+      'INSERT INTO grn_items (grn_id, item_id, brand_sku_id, batch_number, expiry_date, quantity, unit_cost, unit_selling_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [grnRes.insertId, targetItem.id, resolvedBrand?.id ?? null, batch_number.trim(), cleanExp, qty, cost, sellPrice]
     );
 
     let billNumber: string | null = null;
     let entryNumber: string | null = null;
     if (approve_immediately) {
       const batchRes = await execute(
-        "INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, qty_on_hand, unit_cost, status) VALUES (?, 'main_store', ?, ?, ?, ?, 'active')",
-        [targetItem.id, batch_number.trim(), expiry_date, qty, cost]
+        "INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status) VALUES (?, ?, 'main_store', ?, ?, ?, ?, ?, ?, 'active')",
+        [targetItem.id, resolvedBrand?.id ?? null, batch_number.trim(), cleanExp, qty, qty, cost, sellPrice]
       );
       let jeId: number | null = null;
       if (totalCost > 0) {
@@ -13028,7 +13957,7 @@ router.post('/accounting/grvs/:id/decide', requireAuth, requirePermission('finan
 
     const recDate = grn.received_date || (await getClinicToday());
     await assertOpenAccountingPeriod(recDate);
-    const items = await query<{ item_id: number; code: string; batch_number: string; expiry_date: string; quantity: number; unit_cost: number }>(
+    const items = await query<{ item_id: number; brand_sku_id: number | null; code: string; batch_number: string; expiry_date: string | null; quantity: number; unit_cost: number; unit_selling_price: number }>(
       'SELECT gi.*, si.code FROM grn_items gi INNER JOIN store_items si ON si.id = gi.item_id WHERE gi.grn_id = ?',
       [id]
     );
@@ -13062,8 +13991,8 @@ router.post('/accounting/grvs/:id/decide', requireAuth, requirePermission('finan
 
     for (const ln of items) {
       const bRes = await execute(
-        "INSERT INTO stock_batches (item_id, location, batch_number, expiry_date, qty_on_hand, unit_cost, status) VALUES (?, 'main_store', ?, ?, ?, ?, 'active')",
-        [ln.item_id, ln.batch_number, ln.expiry_date, ln.quantity, ln.unit_cost]
+        "INSERT INTO stock_batches (item_id, brand_sku_id, location, batch_number, expiry_date, initial_qty, qty_on_hand, unit_cost, unit_selling_price, status) VALUES (?, ?, 'main_store', ?, ?, ?, ?, ?, ?, 'active')",
+        [ln.item_id, ln.brand_sku_id ?? null, ln.batch_number, ln.expiry_date || null, ln.quantity, ln.quantity, ln.unit_cost, Number(ln.unit_selling_price || 0)]
       );
       await execute(
         `INSERT INTO stock_movements (item_id, batch_id, location, movement_type, quantity_change, unit_cost, total_cost, reference_type, reference_id, journal_entry_id, created_by)
@@ -13550,13 +14479,20 @@ router.get('/reports/:type', requireAuth, async (req: AuthRequest, res: Response
 
   if (type === 'stock-valuation') {
     const rows = await query(
-      `SELECT si.code AS item_code, si.name AS item_name, si.category, sb.location, sb.batch_number,
-              sb.expiry_date, sb.qty_on_hand, sb.unit_cost,
-              ROUND(sb.qty_on_hand * sb.unit_cost, 2) AS stock_value, sb.status
+      `SELECT si.code AS item_code, si.name AS item_name, si.category,
+              COALESCE(im.generic_name, si.name) AS generic_name,
+              COALESCE(ib.brand_name, si.name) AS brand_name,
+              sb.location, sb.batch_number, sb.expiry_date, sb.qty_on_hand, sb.unit_cost,
+              CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(ib.default_selling_price, si.selling_price, 0) END AS unit_selling_price,
+              ROUND(sb.qty_on_hand * sb.unit_cost, 2) AS stock_value,
+              ROUND(sb.qty_on_hand * (CASE WHEN COALESCE(sb.unit_selling_price, 0) > 0 THEN sb.unit_selling_price ELSE COALESCE(ib.default_selling_price, si.selling_price, 0) END), 2) AS retail_value,
+              sb.status
        FROM stock_batches sb
        INNER JOIN store_items si ON si.id = sb.item_id
+       LEFT JOIN inventory_brand_skus ib ON ib.id = sb.brand_sku_id
+       LEFT JOIN inventory_item_masters im ON im.id = ib.master_id
        WHERE sb.qty_on_hand > 0 OR sb.status = 'blocked_expired'
-       ORDER BY sb.expiry_date ASC`
+       ORDER BY CASE WHEN sb.expiry_date IS NULL THEN 1 ELSE 0 END, sb.expiry_date ASC`
     );
     return res.json({ reportType: type, fromDate, toDate, rows });
   }
@@ -15513,21 +16449,31 @@ router.post('/catalog/manage/:entity', requireAuth, requirePermission('catalog.m
     if (!b.code?.trim() || !b.generic_name?.trim() || Number(b.unit_price) < 0) return res.status(400).json({ error: 'Code, generic_name, and valid unit_price are required.' });
     const classification = ['otc', 'prescription_only', 'controlled'].includes(String(b.classification)) ? String(b.classification) : 'prescription_only';
     const rxReq = classification === 'otc' ? 0 : 1;
+    const medCode = b.code.trim().toUpperCase();
+    const genName = b.generic_name.trim();
+    const strengthStr = String(b.strength || '').trim();
+    const formStr = String(b.form || 'Tablet').trim();
+    const uomStr = String(b.unit_of_measure || formStr).trim();
+    const purPrice = Number(b.purchase_price || Number(b.unit_price) * 0.55);
+    const sellPrice = Number(b.unit_price);
+    const reorderLvl = Number(b.reorder_level || 20);
+    const medDisplay = b.medicine_name?.trim() || `${genName} ${strengthStr}`.trim();
+
     const r = await execute(
       `INSERT INTO medicines (code, medicine_name, generic_name, brand_name, category, strength, form, unit_of_measure, purchase_price, unit_price, stock_qty, reorder_level, classification, prescription_required, active, status, batch_number, expiry_date)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 'active', ?, ?)`,
       [
-        b.code.trim().toUpperCase(),
-        b.medicine_name?.trim() || `${b.generic_name.trim()} ${b.strength || ''}`.trim(),
-        b.generic_name.trim(),
+        medCode,
+        medDisplay,
+        genName,
         b.brand_name?.trim() || null,
         b.category?.trim() || 'General',
-        b.strength || '',
-        b.form || 'Tablet',
-        b.unit_of_measure || b.form || 'Tablet',
-        Number(b.purchase_price || Number(b.unit_price) * 0.55),
-        Number(b.unit_price),
-        Number(b.reorder_level || 20),
+        strengthStr,
+        formStr,
+        uomStr,
+        purPrice,
+        sellPrice,
+        reorderLvl,
         classification,
         rxReq,
         b.batch_number || 'INIT-01',
@@ -15535,6 +16481,34 @@ router.post('/catalog/manage/:entity', requireAuth, requirePermission('catalog.m
       ]
     );
     insertedId = r.insertId;
+
+    // Auto-create linked store_items + 3-tier generic master & brand SKU so there are zero orphan medicines
+    const siRes = await execute(
+      'INSERT INTO store_items (code, name, category, unit, medicine_id, reorder_level, unit_cost, selling_price, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+      [medCode, medDisplay, 'medicine', uomStr, insertedId, reorderLvl, purPrice, sellPrice]
+    );
+    const masterLabel = `${genName} ${strengthStr}`.trim();
+    let masterRow = await queryOne<{ id: number }>(
+      "SELECT id FROM inventory_item_masters WHERE LOWER(generic_name) = LOWER(?) AND item_type = 'medicine' AND LOWER(dosage_form_or_spec) = LOWER(?) LIMIT 1",
+      [masterLabel, formStr]
+    );
+    if (!masterRow) {
+      const mIns = await execute(
+        `INSERT INTO inventory_item_masters (master_code, generic_name, item_type, sub_category, dosage_form_or_spec, strength, base_uom, reorder_level, requires_expiry, active)
+         VALUES (?, ?, 'medicine', ?, ?, ?, ?, ?, 1, 1)`,
+        [`MST-${medCode}`.slice(0, 32), masterLabel, classification === 'otc' ? 'otc' : classification === 'controlled' ? 'controlled' : 'prescription', formStr, strengthStr || null, uomStr, reorderLvl]
+      );
+      masterRow = { id: mIns.insertId };
+    }
+    const brandRes = await execute(
+      `INSERT INTO inventory_brand_skus (master_id, sku_code, brand_name, manufacturer, store_item_id, medicine_id, default_unit_cost, default_selling_price, active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [masterRow.id, medCode, b.brand_name?.trim() || medDisplay, b.manufacturer || null, siRes.insertId, insertedId, purPrice, sellPrice]
+    );
+    await execute(
+      'INSERT INTO inventory_uom_conversions (brand_sku_id, uom_name, conversion_to_base, is_purchase_default, is_dispense_default) VALUES (?, ?, 1, 0, 1)',
+      [brandRes.insertId, uomStr]
+    );
   } else if (entity === 'wards') {
     if (!b.code?.trim() || !b.name?.trim() || Number(b.daily_tariff) < 0) return res.status(400).json({ error: 'Code, name, and daily_tariff are required.' });
     const r = await execute('INSERT INTO wards (code, name, department, daily_tariff) VALUES (?, ?, ?, ?)', [
@@ -15587,6 +16561,23 @@ router.put('/catalog/manage/:entity/:id', requireAuth, requirePermission('catalo
         b.reorder_level !== undefined ? Number(b.reorder_level) : null,
         b.classification ?? null,
         b.prescription_required !== undefined ? (b.prescription_required ? 1 : 0) : null,
+        id,
+      ]
+    );
+    await execute(
+      'UPDATE store_items SET unit_cost = COALESCE(?, unit_cost), selling_price = COALESCE(?, selling_price), reorder_level = COALESCE(?, reorder_level) WHERE medicine_id = ?',
+      [
+        b.purchase_price !== undefined ? Number(b.purchase_price) : null,
+        b.unit_price !== undefined ? Number(b.unit_price) : null,
+        b.reorder_level !== undefined ? Number(b.reorder_level) : null,
+        id,
+      ]
+    );
+    await execute(
+      'UPDATE inventory_brand_skus SET default_unit_cost = COALESCE(?, default_unit_cost), default_selling_price = COALESCE(?, default_selling_price) WHERE medicine_id = ?',
+      [
+        b.purchase_price !== undefined ? Number(b.purchase_price) : null,
+        b.unit_price !== undefined ? Number(b.unit_price) : null,
         id,
       ]
     );

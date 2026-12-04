@@ -525,14 +525,27 @@ export interface AppNotification {
 
 export interface FefoBatchOption {
   id: number;
+  item_id?: number;
+  brand_sku_id?: number | null;
+  master_id?: number | null;
+  location?: string;
   batch_number: string;
-  expiry_date: string;
+  expiry_date: string | null;
   qty_on_hand: number;
+  unit_cost?: number;
+  unit_selling_price?: number;
+  effective_selling_price?: number;
+  brand_name?: string | null;
+  manufacturer?: string | null;
+  sku_code?: string | null;
+  medicine_id?: number | null;
 }
 
 export interface PrescriptionItem {
   id: number;
   medicine_id: number;
+  master_id?: number | null;
+  preferred_brand_sku_id?: number | null;
   code: string;
   medicine_name?: string | null;
   generic_name: string;
@@ -557,8 +570,9 @@ export interface PrescriptionItem {
   available_to_bill_qty?: number;
   item_status?: string | null;
   stock_qty: number;
+  main_store_reserve_qty?: number;
   batch_number: string;
-  expiry_date: string;
+  expiry_date: string | null;
   instructions: string | null;
   start_at?: string | null;
   prn_condition?: string | null;
@@ -574,6 +588,9 @@ export interface PharmacySaleItem {
   sale_id: number;
   prescription_item_id: number | null;
   medicine_id: number;
+  brand_sku_id?: number | null;
+  stock_batch_id?: number | null;
+  brand_name?: string | null;
   medicine_name: string;
   generic_name: string;
   code: string;
@@ -840,40 +857,149 @@ export interface AuditLog {
   row_hash: string;
 }
 
+export interface InventoryLocation {
+  id: number;
+  code: string;
+  name: string;
+  location_type: 'main_store' | 'dispensary' | 'clinical_dept' | string;
+  department_code?: string | null;
+  active: number;
+}
+
+export interface InventoryUomConversion {
+  id: number;
+  brand_sku_id: number;
+  uom_name: string;
+  conversion_to_base: number;
+  is_purchase_default: number;
+  is_dispense_default: number;
+}
+
+export interface InventoryBrandSku {
+  id: number;
+  master_id: number;
+  sku_code: string;
+  brand_name: string;
+  manufacturer?: string | null;
+  barcode?: string | null;
+  store_item_id?: number | null;
+  medicine_id?: number | null;
+  default_unit_cost: number;
+  default_selling_price: number;
+  active: number;
+  generic_name?: string;
+  item_type?: 'medicine' | 'non_medicine';
+  sub_category?: string;
+  dosage_form_or_spec?: string;
+  strength?: string | null;
+  base_uom?: string;
+  requires_expiry?: number;
+  reorder_level?: number;
+  uoms?: InventoryUomConversion[];
+  location_stock?: Record<string, number>;
+}
+
+export interface InventoryItemMaster {
+  id: number;
+  master_code: string;
+  generic_name: string;
+  item_type: 'medicine' | 'non_medicine';
+  sub_category: string;
+  dosage_form_or_spec: string;
+  strength?: string | null;
+  base_uom: string;
+  reorder_level: number;
+  requires_expiry: number;
+  notes?: string | null;
+  active: number;
+  brands?: InventoryBrandSku[];
+}
+
+export interface DepartmentConsumption {
+  id: number;
+  consumption_number: string;
+  location_code: string;
+  location_name?: string | null;
+  item_id: number;
+  item_code?: string;
+  item_name?: string;
+  unit?: string;
+  category?: string;
+  batch_id?: number | null;
+  batch_number?: string | null;
+  quantity: number;
+  unit_cost: number;
+  total_cost: number;
+  consumed_by?: number | null;
+  consumed_by_name?: string | null;
+  department_note?: string | null;
+  consumed_at: string;
+}
+
 export interface StoreItem {
   id: number;
   code: string;
   name: string;
-  category: 'medicine' | 'reagent' | 'consumable';
+  category: 'medicine' | 'reagent' | 'consumable' | string;
   unit: string;
   reorder_level: number;
   medicine_id: number | null;
+  brand_sku_id?: number | null;
+  master_id?: number | null;
+  master_code?: string | null;
+  brand_name?: string | null;
+  generic_name?: string | null;
+  item_type?: 'medicine' | 'non_medicine' | string | null;
+  sub_category?: string | null;
+  dosage_form_or_spec?: string | null;
+  manufacturer?: string | null;
+  requires_expiry?: number;
   main_store_qty: number;
   dispensary_qty: number;
   lab_qty: number;
+  ward_qty?: number;
+  nursing_qty?: number;
+  dental_qty?: number;
+  emg_qty?: number;
+  other_dept_qty?: number;
+  location_qtys?: Record<string, number>;
   total_qty: number;
   earliest_expiry: string | null;
+  uoms?: InventoryUomConversion[];
 }
 
 export interface StockBatch {
   id: number;
   item_id: number;
+  brand_sku_id?: number | null;
+  brand_name?: string | null;
+  manufacturer?: string | null;
+  master_id?: number | null;
+  generic_name?: string | null;
+  item_type?: 'medicine' | 'non_medicine' | string | null;
+  requires_expiry?: number;
   item_code: string;
   item_name: string;
   unit: string;
   category: string;
-  location: 'main_store' | 'dispensary' | 'lab' | 'ward';
+  location: string;
   batch_number: string;
-  expiry_date: string;
+  expiry_date: string | null;
+  initial_qty?: number;
   qty_on_hand: number;
   unit_cost: number;
+  unit_selling_price?: number;
+  effective_selling_price?: number;
+  received_uom?: string | null;
+  uom_qty?: number | null;
   status: 'active' | 'depleted' | 'blocked_expired';
   block_reason: string | null;
   received_at: string;
 }
 
 export interface ExpiryAlert extends StockBatch {
-  alert_band: 'expired' | 'critical_30d' | 'warning_90d';
+  alert_band: 'expired' | 'critical_30d' | 'warning_60d' | 'watch_90d';
+  days_left?: number;
 }
 
 export interface GoodsReceipt {
@@ -891,6 +1017,7 @@ export interface StockRequisitionItem {
   id: number;
   requisition_id: number;
   item_id: number;
+  brand_sku_id?: number | null;
   item_code: string;
   item_name: string;
   unit: string;
@@ -902,7 +1029,7 @@ export interface StockRequisition {
   id: number;
   req_number: string;
   from_location: string;
-  to_location: 'dispensary' | 'lab' | 'ward';
+  to_location: string;
   status: 'pending' | 'issued' | 'cancelled';
   notes: string | null;
   requested_by_name: string | null;
@@ -910,6 +1037,84 @@ export interface StockRequisition {
   requested_at: string;
   issued_at: string | null;
   items: StockRequisitionItem[];
+}
+
+export interface InventoryReportsPayload {
+  generatedAt: string;
+  range: { from: string; to: string };
+  stockBalance: Array<{
+    batch_id: number;
+    batch_number: string;
+    location: string;
+    expiry_date: string | null;
+    qty_on_hand: number;
+    initial_qty: number;
+    unit_cost: number;
+    unit_selling_price: number;
+    status: string;
+    received_at: string;
+    item_id: number;
+    sku_code: string;
+    item_name: string;
+    category: string;
+    base_uom: string;
+    brand_sku_id: number | null;
+    brand_name: string;
+    manufacturer: string | null;
+    master_id: number | null;
+    generic_name: string;
+    item_type: 'medicine' | 'non_medicine' | string;
+    requires_expiry: number;
+    cost_value: number;
+    retail_value: number;
+  }>;
+  valuation: {
+    summary: {
+      totalBatches: number;
+      totalUnits: number;
+      totalCostValue: number;
+      totalRetailValue: number;
+      projectedMargin: number;
+      medicineCostValue: number;
+      medicineRetailValue: number;
+      nonMedCostValue: number;
+    };
+    byLocation: Array<{
+      location: string;
+      units: number;
+      cost_value: number;
+      retail_value: number;
+    }>;
+    rows: InventoryReportsPayload['stockBalance'];
+  };
+  expiryReport: {
+    summary: {
+      expiredCount: number;
+      critical30dCount: number;
+      warning60dCount: number;
+      watch90dCount: number;
+      valueAtRisk: number;
+    };
+    rows: Array<InventoryReportsPayload['stockBalance'][number] & { days_left: number; alert_band: ExpiryAlert['alert_band'] }>;
+  };
+  departmentalConsumption: {
+    byDepartment: Array<{
+      location_code: string;
+      location_name: string;
+      events: number;
+      total_units: number;
+      total_cost: number;
+    }>;
+    transfersAndMovements: Array<{
+      location: string;
+      location_name: string;
+      category: string;
+      tx_count: number;
+      total_units: number;
+      total_cost: number;
+    }>;
+    rows: DepartmentConsumption[];
+  };
 }
 
 export interface PatientDeposit {
@@ -1787,13 +1992,14 @@ export interface MedicineCatalogItem {
   active: number;
   status?: string;
   batch_number: string;
-  expiry_date: string;
+  expiry_date: string | null;
   batches?: Array<{
     item_id: number;
     qty_on_hand: number;
     batch_number: string;
-    expiry_date: string;
+    expiry_date: string | null;
     unit_cost: number;
+    unit_selling_price?: number;
     location: string;
   }>;
 }

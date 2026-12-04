@@ -15,6 +15,7 @@ import {
 import { apiFetch } from '../../lib/api';
 import { useRealtimeSync } from '../../lib/useRealtimeSync';
 import type {
+  FefoBatchOption,
   PharmacySettingsConfig,
   Prescription,
   PrescriptionItem,
@@ -59,6 +60,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
   // Per-prescription item selection & quantities for billing ("Send to Cashier")
   const [checkedItems, setCheckedItems] = useState<Record<number, Record<number, boolean>>>({});
   const [billQtyDrafts, setBillQtyDrafts] = useState<Record<number, Record<number, string>>>({});
+  const [selectedBatchByRxItem, setSelectedBatchByRxItem] = useState<Record<number, Record<number, number>>>({});
   const [externalMarkDrafts, setExternalMarkDrafts] = useState<Record<number, Record<number, boolean>>>({});
   const [discountDrafts, setDiscountDrafts] = useState<Record<number, string>>({});
   const [billNotesDrafts, setBillNotesDrafts] = useState<Record<number, string>>({});
@@ -142,9 +144,35 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
     return Math.max(0, Number(it.quantity) - Number(it.dispensed_qty || 0) - Number(it.pending_billed_qty || 0));
   }
 
+  function getChosenBatch(rxId: number, it: PrescriptionItem): FefoBatchOption | null {
+    const batches = it.fefo_batches || [];
+    if (batches.length === 0) return null;
+    const chosenId = selectedBatchByRxItem[rxId]?.[it.id];
+    if (chosenId) {
+      const found = batches.find((b) => b.id === chosenId);
+      if (found) return found;
+    }
+    return batches[0];
+  }
+
+  function getItemEffectiveStock(rxId: number, it: PrescriptionItem): number {
+    const chosen = getChosenBatch(rxId, it);
+    if (chosen) return Math.max(0, Number(chosen.qty_on_hand || 0));
+    return Math.max(0, Number(it.stock_qty || 0));
+  }
+
+  function getItemEffectivePrice(pr: Prescription, it: PrescriptionItem): number {
+    if (pr.patient_type === 'exempt') return 0;
+    const chosen = getChosenBatch(pr.id, it);
+    if (chosen) {
+      return Number(chosen.effective_selling_price ?? chosen.unit_selling_price ?? it.unit_price ?? 0);
+    }
+    return Number(it.unit_price || 0);
+  }
+
   function isItemChecked(rxId: number, it: PrescriptionItem): boolean {
     const availBill = getItemAvailToBill(it);
-    if (availBill <= 0 || Number(it.stock_qty || 0) <= 0) return false;
+    if (availBill <= 0 || getItemEffectiveStock(rxId, it) <= 0) return false;
     const rxChecks = checkedItems[rxId];
     if (rxChecks && rxChecks[it.id] !== undefined) return rxChecks[it.id];
     return true;
@@ -152,7 +180,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
 
   function getItemBillQty(rxId: number, it: PrescriptionItem): number {
     const availBill = getItemAvailToBill(it);
-    const maxSellable = Math.min(availBill, Math.max(0, Number(it.stock_qty || 0)));
+    const maxSellable = Math.min(availBill, getItemEffectiveStock(rxId, it));
     const draft = billQtyDrafts[rxId]?.[it.id];
     if (draft !== undefined) {
       const parsed = Math.floor(Number(draft) || 0);
@@ -165,7 +193,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
     const map: Record<number, boolean> = {};
     for (const it of pr.items) {
       const availBill = getItemAvailToBill(it);
-      map[it.id] = checked && availBill > 0 && Number(it.stock_qty || 0) > 0;
+      map[it.id] = checked && availBill > 0 && getItemEffectiveStock(pr.id, it) > 0;
     }
     setCheckedItems((prev) => ({ ...prev, [pr.id]: map }));
   }
@@ -176,10 +204,13 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
         const markExt = Boolean(externalMarkDrafts[pr.id]?.[it.id]);
         const checked = isItemChecked(pr.id, it);
         const qty = checked && !markExt ? getItemBillQty(pr.id, it) : 0;
+        const chosenBatch = getChosenBatch(pr.id, it);
         return {
           item_id: it.id,
           selected_qty: qty,
           mark_external: markExt,
+          selected_batch_id: chosenBatch ? chosenBatch.id : undefined,
+          selected_brand_sku_id: chosenBatch?.brand_sku_id ?? undefined,
         };
       })
       .filter((l) => l.selected_qty > 0 || l.mark_external);
@@ -220,6 +251,11 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
         return next;
       });
       setBillQtyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[pr.id];
+        return next;
+      });
+      setSelectedBatchByRxItem((prev) => {
         const next = { ...prev };
         delete next[pr.id];
         return next;
@@ -704,9 +740,12 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                                 return (
                                   <div key={si.id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                                     <div className="text-slate-700">
-                                      <span className="font-medium text-slate-900">{si.generic_name}</span>
+                                      <span className="font-medium text-slate-900">
+                                        {si.generic_name}
+                                        {si.brand_name ? ` (${si.brand_name})` : ''}
+                                      </span>
                                       <span className="font-mono text-slate-500 ml-2">
-                                        Billed {si.quantity} · Dispensed {si.dispensed_qty}
+                                        Billed {si.quantity} × ${Number(si.unit_price || 0).toFixed(2)} · Dispensed {si.dispensed_qty}
                                         {si.batch_number ? ` · Batch ${si.batch_number}` : ''}
                                       </span>
                                     </div>
@@ -803,19 +842,23 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                       const availToBill = getItemAvailToBill(it);
                       const pendingBilled = Number(it.pending_billed_qty || 0);
                       const remainingTotal = Math.max(0, Number(it.quantity) - Number(it.dispensed_qty || 0));
-                      const stockAvail = Number(it.stock_qty || 0);
+                      const poolAvail = Number(it.stock_qty || 0);
+                      const chosenBatch = getChosenBatch(activeRx.id, it);
+                      const batchAvail = getItemEffectiveStock(activeRx.id, it);
+                      const mainStoreReserve = Number(it.main_store_reserve_qty || 0);
                       const checked = isItemChecked(activeRx.id, it);
                       const markExt = Boolean(externalMarkDrafts[activeRx.id]?.[it.id]);
                       const billQty = checked && !markExt ? getItemBillQty(activeRx.id, it) : 0;
-                      const unitPrice = activeRx.patient_type === 'exempt' ? 0 : Number(it.unit_price || 0);
+                      const unitPrice = getItemEffectivePrice(activeRx, it);
                       const lineSub = billQty * unitPrice;
+                      const isRxActive = !['dispensed', 'cancelled', 'expired', 'discontinued'].includes(activeRx.status);
 
                       return (
                         <tr key={it.id} className="hover:bg-slate-50/70 align-top">
                           <td className="py-3 px-3">
                             <input
                               type="checkbox"
-                              disabled={availToBill <= 0 || stockAvail <= 0 || ['dispensed', 'cancelled', 'expired', 'discontinued'].includes(activeRx.status)}
+                              disabled={availToBill <= 0 || batchAvail <= 0 || !isRxActive}
                               checked={checked && !markExt}
                               onChange={(e) =>
                                 setCheckedItems((prev) => ({
@@ -840,10 +883,47 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                                 {it.stop_review_at ? ` · Review/Stop: ${it.stop_review_at}` : ''}
                               </div>
                             )}
-                            {it.fefo_batches && it.fefo_batches.length > 0 && (
-                              <div className="font-mono text-[11px] text-slate-500 mt-1">
-                                FEFO: {it.fefo_batches.slice(0, 2).map((b) => `${b.batch_number} (exp ${b.expiry_date}: ${b.qty_on_hand})`).join(' · ')}
+                            {it.fefo_batches && it.fefo_batches.length > 0 && availToBill > 0 && isRxActive ? (
+                              <div className="mt-1.5">
+                                <label className="block text-[10px] font-medium uppercase tracking-wide text-slate-500 mb-0.5">
+                                  Dispensary Brand &amp; Batch (Unit Price)
+                                </label>
+                                <select
+                                  value={chosenBatch?.id ?? it.fefo_batches[0].id}
+                                  onChange={(e) => {
+                                    const bId = Number(e.target.value);
+                                    setSelectedBatchByRxItem((prev) => ({
+                                      ...prev,
+                                      [activeRx.id]: { ...(prev[activeRx.id] || {}), [it.id]: bId },
+                                    }));
+                                  }}
+                                  className="w-full max-w-md px-2 py-1 text-[11px] font-mono border border-slate-300 rounded bg-white text-slate-800"
+                                >
+                                  {it.fefo_batches.map((b) => {
+                                    const bPrice =
+                                      activeRx.patient_type === 'exempt'
+                                        ? 0
+                                        : Number(b.effective_selling_price ?? b.unit_selling_price ?? it.unit_price ?? 0);
+                                    return (
+                                      <option key={b.id} value={b.id}>
+                                        {b.brand_name || it.brand_name || 'Generic'}
+                                        {b.sku_code ? ` [${b.sku_code}]` : ''} · {b.batch_number} · Exp {b.expiry_date || 'No Exp'} · {b.qty_on_hand} avail · ${bPrice.toFixed(2)}/u
+                                      </option>
+                                    );
+                                  })}
+                                </select>
                               </div>
+                            ) : (
+                              it.fefo_batches &&
+                              it.fefo_batches.length > 0 && (
+                                <div className="font-mono text-[11px] text-slate-500 mt-1">
+                                  FEFO:{' '}
+                                  {it.fefo_batches
+                                    .slice(0, 2)
+                                    .map((b) => `${b.brand_name || 'Generic'} ${b.batch_number} (exp ${b.expiry_date || 'N/A'}: ${b.qty_on_hand})`)
+                                    .join(' · ')}
+                                </div>
+                              )
                             )}
                             {pendingBilled > 0 && (
                               <div className="text-[11px] font-medium text-amber-700 mt-0.5 inline-flex items-center gap-1">
@@ -858,11 +938,14 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                             <div className={remainingTotal > 0 ? 'text-amber-700' : 'text-slate-400'}>Rem {remainingTotal}</div>
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums">
-                            <div className={stockAvail <= 0 ? 'text-red-700 font-semibold' : stockAvail < availToBill ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
-                              {stockAvail}
+                            <div className={poolAvail <= 0 ? 'text-red-700 font-semibold' : poolAvail < availToBill ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
+                              {chosenBatch ? `${batchAvail} / ${poolAvail}` : poolAvail}
                             </div>
-                            <div className="text-[11px] text-slate-500">${unitPrice.toFixed(2)}/u</div>
-                            {stockAvail < availToBill && it.store_item_id && canRequestRestock && (
+                            <div className="text-[11px] text-slate-600 font-semibold">${unitPrice.toFixed(2)}/u</div>
+                            {mainStoreReserve > 0 && (
+                              <div className="text-[10px] text-sky-700">Main Store: {mainStoreReserve}</div>
+                            )}
+                            {poolAvail < availToBill && it.store_item_id && canRequestRestock && (
                               <button
                                 type="button"
                                 onClick={() => setRestockTarget({ storeItemId: it.store_item_id!, name: it.generic_name })}
@@ -874,13 +957,13 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                             )}
                           </td>
                           <td className="py-3 px-3 text-right">
-                            {availToBill > 0 && !['dispensed', 'cancelled', 'expired', 'discontinued'].includes(activeRx.status) ? (
+                            {availToBill > 0 && isRxActive ? (
                               <div className="space-y-1 flex flex-col items-end">
                                 <input
                                   type="number"
                                   min={0}
-                                  max={Math.min(availToBill, stockAvail)}
-                                  disabled={!checked || markExt || stockAvail <= 0}
+                                  max={Math.min(availToBill, batchAvail)}
+                                  disabled={!checked || markExt || batchAvail <= 0}
                                   value={checked && !markExt ? String(billQty) : '0'}
                                   onChange={(e) =>
                                     setBillQtyDrafts((prev) => ({
@@ -935,7 +1018,7 @@ export const PrescriptionsDispensePanel: React.FC<PrescriptionsDispensePanelProp
                       const subtotal = activeRx.items.reduce((sum, it) => {
                         if (!isItemChecked(activeRx.id, it) || externalMarkDrafts[activeRx.id]?.[it.id]) return sum;
                         const qty = getItemBillQty(activeRx.id, it);
-                        const price = activeRx.patient_type === 'exempt' ? 0 : Number(it.unit_price || 0);
+                        const price = getItemEffectivePrice(activeRx, it);
                         return sum + qty * price;
                       }, 0);
                       const disc = Math.max(0, Number(discountDrafts[activeRx.id] || 0));

@@ -14,6 +14,8 @@ export interface RxMedicineOption {
   stock_qty: number;
   dispensary_stock?: number;
   dispensary_stock_qty?: number;
+  main_store_stock?: number;
+  main_store_stock_qty?: number;
   unit_price: number;
 }
 
@@ -344,6 +346,7 @@ export const StructuredRxBuilder: React.FC<StructuredRxBuilderProps> = ({
             ? filteredCatalog
             : [pickedMed, ...filteredCatalog];
           const dispStock = pickedMed ? (pickedMed.dispensary_stock_qty ?? pickedMed.dispensary_stock ?? pickedMed.stock_qty ?? 0) : 0;
+          const mainStock = pickedMed ? (pickedMed.main_store_stock_qty ?? pickedMed.main_store_stock ?? 0) : 0;
 
           return (
             <div key={idx} className="p-2.5 bg-slate-50 border border-slate-200 rounded space-y-2">
@@ -363,9 +366,10 @@ export const StructuredRxBuilder: React.FC<StructuredRxBuilderProps> = ({
                     ) : (
                       availList.map((m) => {
                         const st = m.dispensary_stock_qty ?? m.dispensary_stock ?? m.stock_qty ?? 0;
+                        const mst = m.main_store_stock_qty ?? m.main_store_stock ?? 0;
                         return (
                           <option key={m.id} value={m.id}>
-                            {m.medicine_name || m.generic_name} {m.strength} ({m.form || 'unit'}) · Stock {st} · ${Number(m.unit_price).toFixed(2)}
+                            {m.medicine_name || m.generic_name} {m.strength} ({m.form || 'unit'}) · Disp {st}{mst > 0 ? ` (+Main ${mst})` : ''} · ${Number(m.unit_price).toFixed(2)}
                           </option>
                         );
                       })
@@ -444,8 +448,11 @@ export const StructuredRxBuilder: React.FC<StructuredRxBuilderProps> = ({
                 />
                 <div className="sm:col-span-1 flex items-center justify-end gap-1">
                   {pickedMed && (
-                    <span className={`font-mono text-[10px] tabular-nums ${dispStock <= 0 ? 'text-red-700 font-semibold' : 'text-slate-500'}`}>
-                      {dispStock}
+                    <span
+                      title={`Dispensary: ${dispStock}${mainStock > 0 ? ` | Main Store Reserve: ${mainStock}` : ''}`}
+                      className={`font-mono text-[10px] tabular-nums whitespace-nowrap ${dispStock <= 0 ? (mainStock > 0 ? 'text-amber-700 font-semibold' : 'text-red-700 font-semibold') : 'text-slate-500'}`}
+                    >
+                      {dispStock}{mainStock > 0 ? `+${mainStock}` : ''}
                     </span>
                   )}
                   {items.length > 1 && (
