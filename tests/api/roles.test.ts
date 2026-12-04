@@ -111,6 +111,11 @@ const DENIED: Array<{ role: Role; what: string; method: 'post' | 'patch' | 'get'
   { role: 'csh', what: 'post a manual journal', method: 'post', path: () => '/accounting/journal', body: () => ({}) },
   { role: 'doc', what: 'post a manual journal', method: 'post', path: () => '/accounting/journal', body: () => ({}) },
   { role: 'mgr', what: 'post a manual journal', method: 'post', path: () => '/accounting/journal', body: () => ({}) },
+  // Inpatient settlement: Finance finalizes, the cashier refunds
+  { role: 'csh', what: 'finalize an inpatient bill', method: 'post', path: () => '/ipd/admissions/1/bill/finalize' },
+  { role: 'doc', what: 'finalize an inpatient bill', method: 'post', path: () => '/ipd/admissions/1/bill/finalize' },
+  { role: 'acc', what: 'refund an inpatient deposit', method: 'post', path: () => '/ipd/admissions/1/bill/refund', body: () => ({ refund_method: 'cash' }) },
+  { role: 'nur', what: 'collect a deposit', method: 'post', path: () => '/billing/deposits', body: () => ({ patient_id: 1, amount: 10 }) },
   { role: 'nur', what: 'view the accounting overview', method: 'get', path: () => '/accounting/overview' },
   { role: 'lab', what: 'view the accounting overview', method: 'get', path: () => '/accounting/overview' },
 ];

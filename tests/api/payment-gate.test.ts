@@ -124,6 +124,62 @@ describe('OPD consultation gate', () => {
   });
 });
 
+describe('gate cannot be sidestepped at check-in or registration', () => {
+  test('skipping the consultation invoice needs payment.gate.bypass and a reason', async () => {
+    const patient = await registerPatient(rec);
+    const denied = await rec.post('/visits', { patient_id: patient.id, generate_consultation_invoice: false, bypass_reason: 'Known patient, will pay later' });
+    assert.equal(denied.status, 403);
+    const visits = await srv.db.query('SELECT id FROM visits WHERE patient_id = ?', [patient.id]);
+    assert.equal(visits.length, 0, 'refused check-in must not leave a visit behind');
+  });
+
+  test('a failed check-in rolls back its invoice and journal entry', async () => {
+    const patient = await registerPatient(rec);
+    const jeBefore = await srv.db.queryOne<{ n: number }>('SELECT COUNT(*) AS n FROM journal_entries');
+    // Reception may not take money, so collecting payment at check-in fails after the invoice is drafted.
+    const res = await rec.post('/visits', { patient_id: patient.id, collect_payment: true, payment_method: 'cash' });
+    assert.equal(res.status, 403);
+    const invoices = await srv.db.query('SELECT id FROM invoices WHERE patient_id = ?', [patient.id]);
+    assert.equal(invoices.length, 0, 'orphan invoice left behind');
+    const jeAfter = await srv.db.queryOne<{ n: number }>('SELECT COUNT(*) AS n FROM journal_entries');
+    assert.equal(Number(jeAfter!.n), Number(jeBefore!.n), 'orphan journal entry left behind');
+  });
+
+  test('doctor_id must be a real doctor', async () => {
+    const patient = await registerPatient(rec);
+    const cshId = await userId(srv, 'csh@clinic360.local');
+    const res = await rec.post('/visits', { patient_id: patient.id, doctor_id: cshId });
+    assert.equal(res.status, 400);
+  });
+
+  test('registering as credit queues an approval and the patient stays self-pay (gated) meanwhile', async () => {
+    const noReason = await rec.post('/patients', {
+      first_name: 'Credit', last_name: 'NoReason', sex: 'M', date_of_birth: '1980-02-02', phone: '0933000001',
+      patient_type: 'credit', payer_name: 'Acme Corp', charge_registration_card: false,
+    });
+    assert.equal(noReason.status, 400);
+
+    const res = await rec.post('/patients', {
+      first_name: 'Credit', last_name: 'Pending', sex: 'M', date_of_birth: '1980-02-02', phone: '0933000002',
+      patient_type: 'credit', payer_name: 'Acme Corp', payer_change_reason: 'Employer credit agreement', charge_registration_card: false,
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    const patientId = res.body.patient.id;
+    const row = await srv.db.queryOne<{ patient_type: string }>('SELECT patient_type FROM patients WHERE id = ?', [patientId]);
+    assert.equal(row?.patient_type, 'self-pay');
+    const approval = await srv.db.queryOne<{ request_type: string; status: string }>(
+      "SELECT request_type, status FROM approval_requests WHERE entity_type = 'patient' AND entity_id = ?",
+      [patientId]
+    );
+    assert.equal(approval?.request_type, 'payer_credit');
+    assert.equal(approval?.status, 'pending');
+
+    const visit = await createVisit(rec, patientId);
+    assert.equal(visit.consultationInvoiceStatus, 'unpaid');
+    assert.equal((await nur.post(`/visits/${visit.id}/vitals`, VALID_VITALS)).status, 402);
+  });
+});
+
 describe('lab diagnostics gate', () => {
   test('lab cannot collect a sample on an unpaid self-pay order until it is paid', async () => {
     const patient = await registerPatient(rec);
