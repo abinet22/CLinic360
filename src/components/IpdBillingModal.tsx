@@ -227,19 +227,19 @@ export const IpdBillingModal: React.FC<IpdBillingModalProps> = ({ admissionId, u
                     min={0}
                     step="0.01"
                     value={depositRequired}
-                    placeholder={estimate ? money(Number(estimate) * 0.5) : '50% of estimate'}
+                    placeholder="Amount to collect"
                     onChange={(e) => setDepositRequired(e.target.value)}
                     className="w-32 px-2 py-1.5 border border-slate-300 rounded-md"
                   />
                 </label>
                 <input value={estimateNote} onChange={(e) => setEstimateNote(e.target.value)} placeholder="Basis, e.g. 5 days + surgery" className="flex-1 min-w-[160px] px-2 py-1.5 border border-slate-300 rounded-md" />
                 <button
-                  disabled={busy || !estimate}
+                  disabled={busy || !estimate || depositRequired === ''}
                   onClick={() =>
                     run('Estimate saved', async () => {
                       const r = await apiFetch<{ deposit_required: number }>(`/api/ipd/admissions/${admissionId}/estimate`, {
                         method: 'PATCH',
-                        body: JSON.stringify({ estimated_total: Number(estimate), deposit_required: depositRequired === '' ? undefined : Number(depositRequired), note: estimateNote }),
+                        body: JSON.stringify({ estimated_total: Number(estimate), deposit_required: Number(depositRequired), note: estimateNote }),
                       });
                       return `Estimate saved. Cashier notified to collect a deposit of ${money(r.deposit_required)}.`;
                     })

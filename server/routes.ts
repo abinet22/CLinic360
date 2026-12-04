@@ -11209,7 +11209,8 @@ router.patch(
     const required = req.body?.deposit_required === undefined || req.body?.deposit_required === '' ? NaN : Number(req.body.deposit_required);
     const note = String(req.body?.note || '').trim();
     if (!Number.isFinite(estimate) || estimate <= 0) return res.status(400).json({ error: 'A positive estimated total is required.' });
-    const deposit = Number.isFinite(required) ? required : Number((estimate * 0.5).toFixed(2));
+    if (!Number.isFinite(required)) return res.status(400).json({ error: 'Enter the deposit amount the patient must pay.' });
+    const deposit = required;
     if (deposit < 0 || deposit > estimate) return res.status(400).json({ error: 'The deposit must be between 0 and the estimated total.' });
     const adm = await queryOne<{ id: number; patient_id: number; status: string; bill_status: string; estimated_total: number }>(
       'SELECT id, patient_id, status, bill_status, estimated_total FROM admissions WHERE id = ?',
